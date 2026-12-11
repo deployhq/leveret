@@ -10,6 +10,10 @@ module Leveret
     # child's exit by seconds rather than pinning a fork slot.
     CHILD_EXIT_HOOK_TIMEOUT = 5
 
+    # Serialises settling deliveries: each child's result is settled from its own thread in the parent, and they all
+    # share Leveret.channel.
+    SETTLE_LOCK = Mutex.new
+
     # @!attribute queues
     #   @return [Array<Queue>] All of the queues this worker is going to subscribe to
     # @!attribute consumers
@@ -89,32 +93,71 @@ module Leveret
       end
     end
 
-    # Fork the current process and run the job described by #payload in the newly created child process.
-    # Detach the main process from the child so we can return to the main loop without waiting for it to finish
-    # processing the job.
+    # Fork the current process and run the job described by #payload in the newly created child process. The parent
+    # returns to the main loop at once; a thread waits for the child's result and settles the message.
+    #
+    # The parent settles (acknowledges, rejects or requeues) because a delivery can only be settled on the channel
+    # that received it, which is the parent's. A child writing on the parent's connection worked over plain AMQP by
+    # luck and breaks it outright over TLS (see Leveret.drop_inherited_connection!).
     #
     # @param [Message] payload Message meta and payload to process
     def fork_and_run(incoming_message)
+      reader, writer = IO.pipe
       pid = fork do
+        reader.close
         self.process_name = 'leveret-worker-child'
-        log.info "[#{incoming_message.delivery_tag}] Forked to child process #{pid} to run" \
+        log.info "[#{incoming_message.delivery_tag}] Forked to child process #{Process.pid} to run" \
           "#{incoming_message.params[:job]}"
 
         Leveret.reset_connection!
         Leveret.configuration.after_fork.call
 
         result = perform_job(incoming_message.params)
-        result_handler = Leveret::ResultHandler.new(incoming_message)
-        result_handler.handle(result)
+        report_result(writer, result)
 
-        log.info "[#{incoming_message.delivery_tag}] Exiting child process #{pid}"
+        log.info "[#{incoming_message.delivery_tag}] Exiting child process #{Process.pid}"
         run_before_child_exit_hook
         flush_own_log
         exit!(0)
       end
 
-      # Master doesn't need to know how it all went down, the worker will report it's own status back to the queue
-      Process.detach(pid)
+      writer.close
+      settle_when_reported(pid, reader, incoming_message)
+    end
+
+    # Hand the job's result to the parent as one line. The parent settles the message as soon as it arrives, before
+    # this child's exit hook runs, as when the child acknowledged it itself.
+    def report_result(writer, result)
+      writer.puts(result.to_s)
+      writer.close
+    end
+
+    # Wait (in a thread, so the main loop keeps consuming) for the child's result, settle the message with it, then
+    # reap the child. Reads one line rather than to EOF: a job that forks again would hold the pipe open.
+    #
+    # A child that ends without reporting (killed, or crashed outside the job) leaves the message unacknowledged, as it
+    # always has: RabbitMQ redelivers it when this channel closes.
+    def settle_when_reported(pid, reader, incoming_message)
+      Thread.new do
+        begin
+          line = reader.gets
+          reader.close
+          if line
+            SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(line.strip.to_sym) }
+          else
+            log.warn "[#{incoming_message.delivery_tag}] Child process #{pid} ended without reporting a result; " \
+              "leaving the message unacknowledged"
+          end
+        rescue StandardError => e
+          log.error "[#{incoming_message.delivery_tag}] Could not settle the message: #{e.class}: #{e.message}"
+        ensure
+          begin
+            Process.wait(pid)
+          rescue Errno::ECHILD
+            nil
+          end
+        end
+      end
     end
 
     # Give the host application a chance to flush anything it has buffered before the child
@@ -128,7 +171,8 @@ module Leveret
     # reliably lost. Long jobs hide this, because a periodic flush ships everything except the
     # final batch; short jobs can lose their entire output.
     #
-    # Runs AFTER the acknowledgement, so a hook that hangs cannot cause redelivery. Bounded and
+    # Runs after the child has reported its result, which the parent settles as soon as it
+    # arrives, so a hook that hangs cannot cause redelivery. Bounded and
     # rescued for the same reason: an unreachable sink must never stop a child exiting, or forks
     # accumulate until the host runs out of processes. A failed flush costs log lines; a wedged
     # child costs the worker.
@@ -141,8 +185,9 @@ module Leveret
     end
 
     # Flush OUR OWN log before exit! discards it. This gem's log_file defaults to STDOUT, and a
-    # redirected STDOUT is block-buffered, so `Job returned ...` and `Exiting child process ...`
-    # -- both written in the child, microseconds before exit! -- are usually never written out.
+    # redirected STDOUT is block-buffered, so `Exiting child process ...` and anything the job
+    # logged -- written in the child, microseconds before exit! -- are usually never written out.
+    # (`Job returned ...` is logged by the parent since it settles the message.)
     #
     # This is not theoretical. On one production host over two days the log held 4,769
     # "Forked to child" lines (written by the PARENT, which exits normally and flushes) against

@@ -1,5 +1,13 @@
 require 'spec_helper'
 
+class DyingTestJob
+  include Leveret::Job
+
+  def perform
+    exit!(1)
+  end
+end
+
 describe Leveret::Worker do
   describe '.new' do
     it 'uses the default queue if none is specified' do
@@ -77,8 +85,8 @@ describe Leveret::Worker do
     end
   end
 
-  # The child writes "Job returned ..." and "Exiting child process ..." microseconds before
-  # exit!, and a redirected STDOUT is block-buffered, so without this both are usually lost.
+  # The child writes "Exiting child process ..." (and whatever the job logged) microseconds before
+  # exit!, and a redirected STDOUT is block-buffered, so without this it is usually lost.
   describe '#flush_own_log' do
     # Built BEFORE the logger is stubbed: Worker.new logs while connecting to its queues, so a
     # stub installed first would be exercised by construction rather than by the method itself.
@@ -104,6 +112,57 @@ describe Leveret::Worker do
       allow(Leveret).to receive(:log).and_return(Logger.new(io))
 
       expect { worker.send(:flush_own_log) }.not_to raise_error
+    end
+  end
+
+  describe '#fork_and_run' do
+    # Stands in for the delivery's channel. A call made in a forked child lands in the child's copy of this object,
+    # so the parent only ever sees the calls it made itself.
+    let(:recorder) do
+      Class.new do
+        attr_reader :calls
+
+        def initialize
+          @calls = []
+        end
+
+        def acknowledge(tag, *)
+          @calls << [:acknowledge, tag, Process.pid]
+        end
+
+        def reject(tag, requeue = false)
+          @calls << [requeue ? :requeue : :reject, tag, Process.pid]
+        end
+      end.new
+    end
+    let(:worker) { Leveret::Worker.new('test') }
+
+    def run_in_fork(job_class)
+      delivery_info = OpenStruct.new(delivery_tag: 'tag-1', routing_key: 'test', channel: recorder)
+      params = Leveret::Parameters.new(job: job_class.name, params: {})
+      message = Leveret::Message.new(delivery_info, OpenStruct.new(priority: 1), params)
+      worker.send(:fork_and_run, message).join(10)
+    end
+
+    it 'acknowledges a successful job from the parent process' do
+      run_in_fork(TestJob)
+      expect(recorder.calls).to eq([[:acknowledge, 'tag-1', Process.pid]])
+    end
+
+    it 'rejects a rejected job from the parent process' do
+      run_in_fork(RejectTestJob)
+      expect(recorder.calls).to eq([[:reject, 'tag-1', Process.pid]])
+    end
+
+    it 'requeues a requeued job from the parent process' do
+      run_in_fork(RequeueTestJob)
+      expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+    end
+
+    it 'leaves the message unsettled when the child ends without reporting, and reaps it' do
+      thread = run_in_fork(DyingTestJob)
+      expect(thread).not_to be_alive
+      expect(recorder.calls).to eq([])
     end
   end
 end

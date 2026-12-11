@@ -47,6 +47,7 @@ module Leveret
     # @see http://reference.rubybunny.info/Bunny/Exchange.html Bunny documentation
     # @return [Bunny::Exchange] RabbitMQ exchange
     def exchange
+      drop_inherited_connection!
       @exchange ||= channel.exchange(Leveret.configuration.exchange_name, type: :direct, durable: true,
         auto_delete: false)
     end
@@ -57,6 +58,7 @@ module Leveret
     # @see http://reference.rubybunny.info/Bunny/Channel.html Bunny documentation
     # @return [Bunny::Channel] RabbitMQ chanel
     def channel
+      drop_inherited_connection!
       @channel ||= begin
         chan = mq_connection.create_channel
         chan.prefetch(configuration.concurrent_fork_count)
@@ -65,12 +67,17 @@ module Leveret
     end
 
     def delay_queue
+      drop_inherited_connection!
       @delay_queue ||= Leveret::DelayQueue.new
     end
 
+    # Forget every AMQP object this process holds, so the next use connects afresh. Never closes them: in a forked
+    # child they belong to the parent, and closing writes on the parent's socket.
     def reset_connection!
       @mq_connection = nil
+      @connection_pid = nil
       @channel = nil
+      @exchange = nil
       @delay_queue = nil
     end
 
@@ -88,11 +95,22 @@ module Leveret
     private
 
     def mq_connection
+      drop_inherited_connection!
       @mq_connection ||= begin
         conn = Bunny.new(configuration.amqp)
         conn.start
+        @connection_pid = Process.pid
         conn
       end
+    end
+
+    # A forked process inherits its parent's connection, channel and exchange objects, which all write on the
+    # parent's socket. Over TLS that cannot work even once: the encryption state lives in each process's memory, so
+    # the first write from a child corrupts the stream and the broker drops the parent's connection (redelivering
+    # every message it had not acknowledged). Any fork, not only Worker's (the host application may fork too), gets
+    # its own connection on first use instead.
+    def drop_inherited_connection!
+      reset_connection! if @connection_pid && @connection_pid != Process.pid
     end
   end
 end
