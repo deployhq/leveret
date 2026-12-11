@@ -32,10 +32,16 @@ module Leveret
       self.queues = queue_names.map { |name| Leveret::Queue.new(name) }
       self.consumers = []
       @time_to_die = false
+      @in_flight = {} # settle thread => delivery tag
+      @in_flight_lock = Mutex.new
     end
 
     # Subscribe to all of the {#queues} and begin processing jobs from them. This will block the main
     # thread until an interrupt is received.
+    #
+    # On interrupt it stops taking new jobs, then waits for every job still running in a child to report and settles
+    # it before returning (see #drain_in_flight): only this process can settle those messages, so leaving early would
+    # have them redelivered and run again.
     def do_work
       log.info "Starting master process for #{queues.map(&:name).join(', ')}"
       prepare_for_work
@@ -43,6 +49,7 @@ module Leveret
       loop do
         if @time_to_die
           cancel_subscriptions
+          drain_in_flight
           break
         end
         sleep 1
@@ -98,38 +105,73 @@ module Leveret
     #
     # The parent settles (acknowledges, rejects or requeues) because a delivery can only be settled on the channel
     # that received it, which is the parent's. A child writing on the parent's connection worked over plain AMQP by
-    # luck and breaks it outright over TLS (see Leveret.drop_inherited_connection!).
+    # luck and breaks it outright over TLS (see Leveret.drop_inherited_connection!). Publishing is the other way round:
+    # the child publishes (enqueues, delay republishes) on its own connection, so the parent's consuming connection
+    # never publishes and a broker blocking publishers cannot hold up its acknowledgements.
     #
     # @param [Message] payload Message meta and payload to process
     def fork_and_run(incoming_message)
       reader, writer = IO.pipe
-      pid = fork do
+      begin
+        pid = fork { run_child(incoming_message, reader, writer) }
+      rescue SystemCallError
         reader.close
-        self.process_name = 'leveret-worker-child'
-        log.info "[#{incoming_message.delivery_tag}] Forked to child process #{Process.pid} to run" \
-          "#{incoming_message.params[:job]}"
-
-        Leveret.reset_connection!
-        Leveret.configuration.after_fork.call
-
-        result = perform_job(incoming_message.params)
-        report_result(writer, result)
-
-        log.info "[#{incoming_message.delivery_tag}] Exiting child process #{Process.pid}"
-        run_before_child_exit_hook
-        flush_own_log
-        exit!(0)
+        writer.close
+        raise
       end
 
       writer.close
       settle_when_reported(pid, reader, incoming_message)
     end
 
+    # Everything the child does. Whatever happens, it leaves through exit!, after its exit hook and log flush: never
+    # through a normal exit, which would run the at_exit handlers inherited from the parent. A child that fails before
+    # reporting leaves its message unacknowledged (redelivered later), as it always has.
+    def run_child(incoming_message, reader, writer)
+      status = 0
+      tag = incoming_message.delivery_tag
+      begin
+        reader.close
+        self.process_name = 'leveret-worker-child'
+        log.info "[#{tag}] Forked to child process #{Process.pid} to run #{incoming_message.params[:job]}"
+
+        Leveret.reset_connection!
+        Leveret.configuration.after_fork.call
+
+        result = perform_job(incoming_message.params)
+        Leveret.delay_queue.republish(incoming_message) if result == :delay
+        close_own_connection(tag)
+        report_result(writer, result, tag)
+
+        log.info "[#{tag}] Exiting child process #{Process.pid}"
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        status = 1
+        log.error "[#{tag}] Child process #{Process.pid} failed: #{e.class}: #{e.message}"
+      ensure
+        run_before_child_exit_hook
+        flush_own_log
+        exit!(status)
+      end
+    end
+
+    # Close the connection this child opened (to enqueue, or to republish a delayed message) and wait for the broker
+    # to confirm, so everything it published has reached the broker before the parent acknowledges the job. Leaving
+    # via exit! with it open would drop the connection abruptly, and could lose the last publish. Bounded: a broker
+    # that does not answer costs the child seconds, never its exit.
+    def close_own_connection(tag)
+      Timeout.timeout(CHILD_EXIT_HOOK_TIMEOUT) { Leveret.close_own_connection! }
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      log.warn "[#{tag}] Could not close the child's connection: #{e.class}: #{e.message}"
+    end
+
     # Hand the job's result to the parent as one line. The parent settles the message as soon as it arrives, before
-    # this child's exit hook runs, as when the child acknowledged it itself.
-    def report_result(writer, result)
+    # this child's exit hook runs, as when the child acknowledged it itself. If the parent has gone (it was killed
+    # rather than interrupted), nothing can settle the message any more; say so and carry on to exit.
+    def report_result(writer, result, tag)
       writer.puts(result.to_s)
       writer.close
+    rescue Errno::EPIPE, IOError => e
+      log.warn "[#{tag}] Could not report the result (#{result}) to the parent: #{e.class}"
     end
 
     # Wait (in a thread, so the main loop keeps consuming) for the child's result, settle the message with it, then
@@ -138,26 +180,58 @@ module Leveret
     # A child that ends without reporting (killed, or crashed outside the job) leaves the message unacknowledged, as it
     # always has: RabbitMQ redelivers it when this channel closes.
     def settle_when_reported(pid, reader, incoming_message)
-      Thread.new do
-        begin
-          line = reader.gets
-          reader.close
-          if line
-            SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(line.strip.to_sym) }
-          else
-            log.warn "[#{incoming_message.delivery_tag}] Child process #{pid} ended without reporting a result; " \
-              "leaving the message unacknowledged"
-          end
-        rescue StandardError => e
-          log.error "[#{incoming_message.delivery_tag}] Could not settle the message: #{e.class}: #{e.message}"
-        ensure
+      @in_flight_lock.synchronize do
+        thread = Thread.new do
           begin
-            Process.wait(pid)
-          rescue Errno::ECHILD
-            nil
+            line = reader.gets
+            reader.close
+            if line
+              SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(line.strip.to_sym) }
+            else
+              log.warn "[#{incoming_message.delivery_tag}] Child process #{pid} ended without reporting a result; " \
+                "leaving the message unacknowledged"
+            end
+          rescue StandardError => e
+            log.error "[#{incoming_message.delivery_tag}] Could not settle the message: #{e.class}: #{e.message}"
+          ensure
+            begin
+              Process.wait(pid)
+            rescue Errno::ECHILD
+              nil
+            end
+            @in_flight_lock.synchronize { @in_flight.delete(Thread.current) }
           end
         end
+        @in_flight[thread] = incoming_message.delivery_tag
+        thread
       end
+    end
+
+    # Wait for every job still running in a child to report, and settle it, keeping this process and its connection
+    # alive meanwhile. With Configuration#shutdown_timeout set, give up after that many seconds and name what is left
+    # unsettled: RabbitMQ redelivers those messages once the children holding this connection's socket exit.
+    def drain_in_flight
+      deadline = configuration.shutdown_timeout && monotonic_now + configuration.shutdown_timeout
+      announced = false
+      loop do
+        pending = @in_flight_lock.synchronize { @in_flight.dup }
+        break if pending.empty?
+
+        unless announced
+          log.info "Waiting for #{pending.size} running job(s) to finish before exiting"
+          announced = true
+        end
+        remaining = deadline && deadline - monotonic_now
+        if remaining && remaining <= 0
+          log.warn "Exiting with #{pending.size} job(s) not settled, to be redelivered: #{pending.values.join(', ')}"
+          break
+        end
+        pending.keys.first.join(remaining ? [remaining, 1].min : 1)
+      end
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     # Give the host application a chance to flush anything it has buffered before the child

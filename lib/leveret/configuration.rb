@@ -31,18 +31,22 @@ module Leveret
   # @!attribute error_handler
   #   @return [Proc] A proc which will be called if a job raises an exception. Default: +proc {|ex| ex }+
   # @!attribute before_child_exit
-  #   @return [Proc] A proc executed in the child immediately before it exits, after the message has been
-  #     acknowledged. The child leaves via +Kernel#exit!+, which skips +at_exit+ and every buffer with it, so
-  #     any sink that batches in memory (an HTTP log shipper, a metrics client) silently loses whatever the
-  #     job wrote last. Use this hook to flush those. Bounded by
+  #   @return [Proc] A proc executed in the child immediately before it exits, after it has reported its result
+  #     to the parent (which settles the message). The child leaves via +Kernel#exit!+, which skips +at_exit+ and
+  #     every buffer with it, so any sink that batches in memory (an HTTP log shipper, a metrics client) silently
+  #     loses whatever the job wrote last. Use this hook to flush those. Bounded by
   #     {Worker::CHILD_EXIT_HOOK_TIMEOUT} and rescued, so a slow sink cannot stop a child exiting.
   #     Default: +proc {}+
   # @!attribute concurrent_fork_count
   #   @return [Integer] The number of jobs that can be processes simultanously. Default: +1+
+  # @!attribute shutdown_timeout
+  #   @return [Numeric, nil] On interrupt, how many seconds the worker waits for jobs still running in its children
+  #     to finish before it exits. Only the worker can settle those messages, so any left when it gives up are
+  #     redelivered and run again. Default: +nil+, wait for every one of them however long it takes.
   class Configuration
     attr_accessor :amqp, :exchange_name, :queue_name_prefix, :log_file, :log_level, :default_queue_name, :after_fork,
       :error_handler, :concurrent_fork_count, :delay_exchange_name, :delay_queue_name, :delay_time,
-      :before_child_exit
+      :before_child_exit, :shutdown_timeout
 
     # Create a new instance of Configuration with a set of sane defaults.
     def initialize
@@ -65,6 +69,7 @@ module Leveret
       self.before_child_exit = proc {}
       self.error_handler = proc { |ex| ex }
       self.concurrent_fork_count = 1
+      self.shutdown_timeout = nil
     end
   end
 end

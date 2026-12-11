@@ -59,9 +59,10 @@ describe Leveret::ResultHandler do
   end
 
   describe '#delay' do
-    it 'calls ack on the channel and publishes to the delay queue' do
+    # The child republishes before it reports :delay (Worker#run_child); the parent only acknowledges.
+    it 'calls ack on the channel and does not publish' do
       expect(channel).to receive(:acknowledge).with(delivery_info.delivery_tag)
-      expect(Leveret.delay_queue).to receive(:republish).with(message)
+      expect(Leveret.delay_queue).not_to receive(:republish)
 
       handler.delay
     end

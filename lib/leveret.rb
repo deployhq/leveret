@@ -81,6 +81,17 @@ module Leveret
       @delay_queue = nil
     end
 
+    # Close the connection this process opened, waiting for the broker to confirm, so anything it published has
+    # reached the broker. Leaves a connection inherited from a parent alone (closing it would write on the parent's
+    # socket). Used by a Worker child before it reports its result.
+    def close_own_connection!
+      return unless @mq_connection && @connection_pid == Process.pid
+
+      connection = @mq_connection
+      reset_connection!
+      connection.close
+    end
+
     # Logger used throughout Leveret, see {Configuration} for config options.
     #
     # @return [Logger] Standard ruby logger

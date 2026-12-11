@@ -8,6 +8,22 @@ class DyingTestJob
   end
 end
 
+class SlowTestJob
+  include Leveret::Job
+
+  def perform
+    sleep(params[:seconds] || 0.5)
+  end
+end
+
+class DelayTestJob
+  include Leveret::Job
+
+  def perform
+    raise DelayJob
+  end
+end
+
 describe Leveret::Worker do
   describe '.new' do
     it 'uses the default queue if none is specified' do
@@ -115,7 +131,7 @@ describe Leveret::Worker do
     end
   end
 
-  describe '#fork_and_run' do
+  describe 'settling messages from forked children' do
     # Stands in for the delivery's channel. A call made in a forked child lands in the child's copy of this object,
     # so the parent only ever sees the calls it made itself.
     let(:recorder) do
@@ -137,32 +153,115 @@ describe Leveret::Worker do
     end
     let(:worker) { Leveret::Worker.new('test') }
 
-    def run_in_fork(job_class)
-      delivery_info = OpenStruct.new(delivery_tag: 'tag-1', routing_key: 'test', channel: recorder)
-      params = Leveret::Parameters.new(job: job_class.name, params: {})
-      message = Leveret::Message.new(delivery_info, OpenStruct.new(priority: 1), params)
-      worker.send(:fork_and_run, message).join(10)
+    def message_for(job_name, tag: 'tag-1', params: {})
+      delivery_info = OpenStruct.new(delivery_tag: tag, routing_key: 'test', channel: recorder)
+      Leveret::Message.new(delivery_info, OpenStruct.new(priority: 1),
+        Leveret::Parameters.new(job: job_name, params: params))
     end
 
-    it 'acknowledges a successful job from the parent process' do
-      run_in_fork(TestJob)
-      expect(recorder.calls).to eq([[:acknowledge, 'tag-1', Process.pid]])
+    def start_in_fork(job_class, **opts)
+      worker.send(:fork_and_run, message_for(job_class.name, **opts))
     end
 
-    it 'rejects a rejected job from the parent process' do
-      run_in_fork(RejectTestJob)
-      expect(recorder.calls).to eq([[:reject, 'tag-1', Process.pid]])
+    def run_in_fork(job_class, **opts)
+      start_in_fork(job_class, **opts).join(10)
     end
 
-    it 'requeues a requeued job from the parent process' do
-      run_in_fork(RequeueTestJob)
-      expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+    describe '#fork_and_run' do
+      it 'acknowledges a successful job from the parent process' do
+        run_in_fork(TestJob)
+        expect(recorder.calls).to eq([[:acknowledge, 'tag-1', Process.pid]])
+      end
+
+      it 'rejects a rejected job from the parent process' do
+        run_in_fork(RejectTestJob)
+        expect(recorder.calls).to eq([[:reject, 'tag-1', Process.pid]])
+      end
+
+      it 'requeues a requeued job from the parent process' do
+        run_in_fork(RequeueTestJob)
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      end
+
+      it 'settles children running at the same time each exactly once' do
+        threads = %w[tag-1 tag-2 tag-3].map { |tag| start_in_fork(SlowTestJob, tag: tag, params: { seconds: 0.3 }) }
+        threads.each { |t| t.join(10) }
+        expect(recorder.calls.sort).to eq(%w[tag-1 tag-2 tag-3].map { |tag| [:acknowledge, tag, Process.pid] })
+      end
+
+      it 'acknowledges a delayed job, whose child has already put it on the delay queue' do
+        name = Leveret.configuration.delay_queue_name
+        Leveret.delay_queue # declares the delay queue
+        before = Leveret.channel.queue_declare(name, passive: true).message_count
+
+        run_in_fork(DelayTestJob)
+
+        expect(recorder.calls).to eq([[:acknowledge, 'tag-1', Process.pid]])
+        expect(Leveret.channel.queue_declare(name, passive: true).message_count).to eq(before + 1)
+      ensure
+        # Otherwise it expires into the test queue seconds later, under another example.
+        Leveret.channel.queue_purge(name)
+      end
+
+      it 'leaves the message unsettled when the child ends without reporting, and reaps it' do
+        thread = run_in_fork(DyingTestJob)
+        expect(thread).not_to be_alive
+        expect(recorder.calls).to eq([])
+      end
+
+      it 'leaves the message unsettled when the child fails outside the job' do
+        thread = worker.send(:fork_and_run, message_for('NoSuchTestJob')).join(10)
+        expect(thread).not_to be_alive
+        expect(recorder.calls).to eq([])
+      end
+
+      it 'closes both ends of the pipe when the fork fails' do
+        pipe = nil
+        allow(IO).to receive(:pipe).and_wrap_original { |original| pipe = original.call }
+        allow(worker).to receive(:fork).and_raise(Errno::EAGAIN)
+
+        expect { worker.send(:fork_and_run, message_for('TestJob')) }.to raise_error(Errno::EAGAIN)
+        expect(pipe).to all(be_closed)
+      end
     end
 
-    it 'leaves the message unsettled when the child ends without reporting, and reaps it' do
-      thread = run_in_fork(DyingTestJob)
-      expect(thread).not_to be_alive
-      expect(recorder.calls).to eq([])
+    describe '#drain_in_flight' do
+      around do |example|
+        original = Leveret.configuration.shutdown_timeout
+        example.run
+      ensure
+        Leveret.configuration.shutdown_timeout = original
+      end
+
+      it 'waits for a running job to finish and settles it before returning' do
+        thread = start_in_fork(SlowTestJob, params: { seconds: 0.5 })
+        worker.send(:drain_in_flight)
+
+        expect(thread).not_to be_alive
+        expect(recorder.calls).to eq([[:acknowledge, 'tag-1', Process.pid]])
+      end
+
+      it 'gives up after shutdown_timeout, leaving the job unsettled' do
+        Leveret.configuration.shutdown_timeout = 0.2
+        thread = start_in_fork(SlowTestJob, params: { seconds: 2 })
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        worker.send(:drain_in_flight)
+
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1.5
+        expect(recorder.calls).to eq([])
+      ensure
+        thread&.join(10)
+      end
+    end
+
+    describe '#report_result' do
+      it 'does not raise when the parent has gone' do
+        reader, writer = IO.pipe
+        reader.close
+
+        expect { worker.send(:report_result, writer, :success, 'tag-1') }.not_to raise_error
+      end
     end
   end
 end
