@@ -10,6 +10,15 @@ describe Leveret do
   end
 
   describe '.configure' do
+    # Restores the broker address afterwards: anything that connects later in the run (a forked child does) would
+    # otherwise get the test address.
+    around do |example|
+      original = Leveret.configuration.amqp
+      example.run
+    ensure
+      Leveret.configuration.amqp = original
+    end
+
     it 'can be configured using a block' do
       amqp = "ampq://test-address/"
 
@@ -50,6 +59,32 @@ describe Leveret do
 
     it 'must survive all consumers disconnecting' do
       expect(exchange.auto_delete?).to be false
+    end
+  end
+
+  describe 'after a fork' do
+    it "gives the child its own channel and exchange and leaves the parent's connection open" do
+      parent_channel = Leveret.channel
+      parent_exchange = Leveret.exchange
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        child_channel = Leveret.channel
+        own = !child_channel.equal?(parent_channel) &&
+              !child_channel.connection.equal?(parent_channel.connection) &&
+              !Leveret.exchange.equal?(parent_exchange) &&
+              Leveret.exchange.channel.equal?(child_channel)
+        writer.puts(own ? 'own' : 'inherited')
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      reported = reader.gets.to_s.strip
+      Process.wait(pid)
+
+      expect(reported).to eq('own')
+      expect(parent_channel).to be_open
+      expect(Leveret.channel).to equal(parent_channel)
     end
   end
 

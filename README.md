@@ -131,6 +131,18 @@ bundle exec leveret_worker --processes 5
 
 It's also possible to set the log level and output from the command line, call up `--help` for more details.
 
+On `INT` or `TERM` a worker stops taking new jobs (a message delivered after that is requeued, not started), then
+waits for the jobs still running in its children to finish and acknowledges them before it exits. Only the worker can
+acknowledge those messages (a delivery is settled on the channel that received it), so a worker that left early would
+have them redelivered and run again. By default it waits however long they take; `config.shutdown_timeout` bounds the
+wait, and anything still running when it expires is redelivered. Starting the replacement worker before stopping the
+old one (as process managers' "start, then term" restart modes do) keeps jobs flowing meanwhile.
+
+Child processes never use the worker's own RabbitMQ connection: they open their own when a job enqueues another, and
+close it before they exit. This matters over TLS, where a forked process writing on its parent's connection breaks it.
+A job is acknowledged only once RabbitMQ has confirmed everything it published (publisher confirms); if that cannot be
+established, for instance because the connection dropped with a message unconfirmed, the job is requeued instead.
+
 ## Configuration
 
 Configuration in Leveret is done via a configure block. In a Rails application it is recommended you place your
@@ -158,6 +170,8 @@ Leveret.configure do |config|
   # The default number of jobs to process simultaniously, this can be overridden by the PROCESSES
   # environment variable when starting a worker
   config.concurrent_fork_count = 1
+  # On INT/TERM, seconds to wait for running jobs before exiting (nil: wait for all of them)
+  config.shutdown_timeout = nil
 end
 ```
 

@@ -23,6 +23,9 @@ require "leveret/version"
 # Top level module, contains things that are required globally by Leveret, such as configuration,
 # the RabbitMQ channel and the logger.
 module Leveret
+  # Raised by {Leveret.confirm_own_publishes!} when RabbitMQ may not have everything this process published.
+  PublishNotConfirmed = Class.new(StandardError)
+
   class << self
     # @!attribute [w] configuration
     #   @return [Configuration] Set a totally new configuration object
@@ -47,6 +50,7 @@ module Leveret
     # @see http://reference.rubybunny.info/Bunny/Exchange.html Bunny documentation
     # @return [Bunny::Exchange] RabbitMQ exchange
     def exchange
+      drop_inherited_connection!
       @exchange ||= channel.exchange(Leveret.configuration.exchange_name, type: :direct, durable: true,
         auto_delete: false)
     end
@@ -57,21 +61,56 @@ module Leveret
     # @see http://reference.rubybunny.info/Bunny/Channel.html Bunny documentation
     # @return [Bunny::Channel] RabbitMQ chanel
     def channel
+      drop_inherited_connection!
       @channel ||= begin
         chan = mq_connection.create_channel
         chan.prefetch(configuration.concurrent_fork_count)
+        chan.confirm_select if @confirm_publishes
         chan
       end
     end
 
     def delay_queue
+      drop_inherited_connection!
       @delay_queue ||= Leveret::DelayQueue.new
     end
 
+    # Forget every AMQP object this process holds, so the next use connects afresh. Never closes them: in a forked
+    # child they belong to the parent, and closing writes on the parent's socket.
     def reset_connection!
       @mq_connection = nil
+      @connection_pid = nil
       @channel = nil
+      @exchange = nil
       @delay_queue = nil
+      @unconfirmed_lost = false
+    end
+
+    # Used by a Worker child before it runs its job: everything this process publishes from now on is confirmed by
+    # the broker, and {.confirm_own_publishes!} checks it all arrived before the job is acknowledged.
+    def confirm_publishes!
+      reset_connection!
+      @confirm_publishes = true
+    end
+
+    # Wait until RabbitMQ has confirmed everything this process published on its own channel. Raises
+    # {PublishNotConfirmed} if it refused a message, or if the connection dropped while a message was still
+    # unconfirmed: Bunny's recovery forgets those, so they may never have arrived. Bounded by Bunny's
+    # continuation timeout (+Timeout::Error+).
+    def confirm_own_publishes!
+      return unless @confirm_publishes && @channel && @connection_pid == Process.pid
+      raise PublishNotConfirmed, 'the connection dropped with messages unconfirmed' if @unconfirmed_lost
+      raise PublishNotConfirmed, 'RabbitMQ refused a message' unless @channel.wait_for_confirms
+    end
+
+    # Close the connection this process opened. Leaves a connection inherited from a parent alone (closing it would
+    # write on the parent's socket). Says nothing about delivery; see {.confirm_own_publishes!}.
+    def close_own_connection!
+      return unless @mq_connection && @connection_pid == Process.pid
+
+      connection = @mq_connection
+      reset_connection!
+      connection.close
     end
 
     # Logger used throughout Leveret, see {Configuration} for config options.
@@ -88,11 +127,29 @@ module Leveret
     private
 
     def mq_connection
+      drop_inherited_connection!
       @mq_connection ||= begin
         conn = Bunny.new(configuration.amqp)
+        if @confirm_publishes
+          # Runs before Bunny reconnects, while the channel still lists what the broker had not confirmed; the
+          # recovered channel starts that list afresh.
+          conn.before_recovery_attempt_starts do
+            @unconfirmed_lost = true if @channel && !@channel.unconfirmed_set.to_a.empty?
+          end
+        end
         conn.start
+        @connection_pid = Process.pid
         conn
       end
+    end
+
+    # A forked process inherits its parent's connection, channel and exchange objects, which all write on the
+    # parent's socket. Over TLS that cannot work even once: the encryption state lives in each process's memory, so
+    # the first write from a child corrupts the stream and the broker drops the parent's connection (redelivering
+    # every message it had not acknowledged). Any fork, not only Worker's (the host application may fork too), gets
+    # its own connection on first use instead.
+    def drop_inherited_connection!
+      reset_connection! if @connection_pid && @connection_pid != Process.pid
     end
   end
 end
