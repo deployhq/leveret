@@ -24,6 +24,19 @@ class DelayTestJob
   end
 end
 
+# Forks a process that holds the result pipe open (a fork without exec inherits it), then dies without reporting.
+class OrphaningTestJob
+  include Leveret::Job
+
+  def perform
+    fork do
+      sleep 3
+      exit!(0)
+    end
+    exit!(1)
+  end
+end
+
 describe Leveret::Worker do
   describe '.new' do
     it 'uses the default queue if none is specified' do
@@ -215,6 +228,29 @@ describe Leveret::Worker do
         expect(recorder.calls).to eq([])
       end
 
+      it 'notices the child has gone even while a process it forked keeps the pipe open' do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        thread = run_in_fork(OrphaningTestJob)
+
+        expect(thread).not_to be_alive
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+        expect(recorder.calls).to eq([])
+      end
+
+      it 'requeues the job instead of acknowledging it when what it published cannot be confirmed' do
+        allow(Leveret).to receive(:confirm_own_publishes!).and_raise(Leveret::PublishNotConfirmed, 'lost') # inherited
+        run_in_fork(TestJob)
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      end
+
+      it 'requeues a delivery that arrives once the worker is stopping, without starting it' do
+        worker.send(:stop_starting_jobs)
+        expect(worker).not_to receive(:fork)
+
+        expect(start_in_fork(TestJob)).to be_nil
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      end
+
       it 'closes both ends of the pipe when the fork fails' do
         pipe = nil
         allow(IO).to receive(:pipe).and_wrap_original { |original| pipe = original.call }
@@ -252,6 +288,24 @@ describe Leveret::Worker do
         expect(recorder.calls).to eq([])
       ensure
         thread&.join(10)
+      end
+
+      it 'does not report a job as unsettled when only its exit hook is still running' do
+        original_hook = Leveret.configuration.before_child_exit
+        Leveret.configuration.before_child_exit = proc { sleep 1 }
+        Leveret.configuration.shutdown_timeout = 0.5
+        io = StringIO.new
+        allow(Leveret).to receive(:log).and_return(Logger.new(io))
+
+        thread = start_in_fork(TestJob)
+        worker.send(:drain_in_flight)
+
+        expect(recorder.calls).to eq([[:acknowledge, 'tag-1', Process.pid]])
+        expect(io.string).not_to include('not settled')
+        expect(io.string).to include('1 settled job(s) finish exiting')
+      ensure
+        thread&.join(10)
+        Leveret.configuration.before_child_exit = original_hook
       end
     end
 
