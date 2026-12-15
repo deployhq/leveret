@@ -166,8 +166,8 @@ describe Leveret::Worker do
     end
     let(:worker) { Leveret::Worker.new('test') }
 
-    def message_for(job_name, tag: 'tag-1', params: {})
-      delivery_info = OpenStruct.new(delivery_tag: tag, routing_key: 'test', channel: recorder)
+    def message_for(job_name, tag: 'tag-1', params: {}, redelivered: false)
+      delivery_info = OpenStruct.new(delivery_tag: tag, routing_key: 'test', channel: recorder, redelivered: redelivered)
       Leveret::Message.new(delivery_info, OpenStruct.new(priority: 1),
         Leveret::Parameters.new(job: job_name, params: params))
     end
@@ -216,16 +216,22 @@ describe Leveret::Worker do
         Leveret.channel.queue_purge(name)
       end
 
-      it 'leaves the message unsettled when the child ends without reporting, and reaps it' do
+      it 'requeues the message once when the child ends without reporting, and reaps it' do
         thread = run_in_fork(DyingTestJob)
+        expect(thread).not_to be_alive
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      end
+
+      it 'leaves a redelivered message unsettled when its child ends without reporting again' do
+        thread = run_in_fork(DyingTestJob, redelivered: true)
         expect(thread).not_to be_alive
         expect(recorder.calls).to eq([])
       end
 
-      it 'leaves the message unsettled when the child fails outside the job' do
+      it 'requeues the message once when the child fails outside the job' do
         thread = worker.send(:fork_and_run, message_for('NoSuchTestJob')).join(10)
         expect(thread).not_to be_alive
-        expect(recorder.calls).to eq([])
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
       end
 
       it 'notices the child has gone even while a process it forked keeps the pipe open' do
@@ -234,12 +240,18 @@ describe Leveret::Worker do
 
         expect(thread).not_to be_alive
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
-        expect(recorder.calls).to eq([])
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
       end
 
       it 'requeues the job instead of acknowledging it when what it published cannot be confirmed' do
         allow(Leveret).to receive(:confirm_own_publishes!).and_raise(Leveret::PublishNotConfirmed, 'lost') # inherited
         run_in_fork(TestJob)
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      end
+
+      it 'requeues a delayed job whose republish fails, instead of leaving it unsettled' do
+        allow_any_instance_of(Leveret::DelayQueue).to receive(:republish).and_raise(IOError, 'closed') # inherited
+        run_in_fork(DelayTestJob)
         expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
       end
 

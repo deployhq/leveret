@@ -83,7 +83,7 @@ module Leveret
       @channel = nil
       @exchange = nil
       @delay_queue = nil
-      @unconfirmed_lost = false
+      @connection_recovered = false
     end
 
     # Used by a Worker child before it runs its job: everything this process publishes from now on is confirmed by
@@ -94,13 +94,17 @@ module Leveret
     end
 
     # Wait until RabbitMQ has confirmed everything this process published on its own channel. Raises
-    # {PublishNotConfirmed} if it refused a message, or if the connection dropped while a message was still
-    # unconfirmed: Bunny's recovery forgets those, so they may never have arrived. Bounded by Bunny's
-    # continuation timeout (+Timeout::Error+).
+    # {PublishNotConfirmed} if it refused a message, or if the connection was recovered at any point since the
+    # channel opened: Bunny's recovery forgets which publishes were unconfirmed (and one made around the recovery may
+    # never be tracked), so nothing published on it can be trusted. Checked before and after the wait, because a
+    # recovery can also start during it. Bounded by Bunny's continuation timeout (+Timeout::Error+).
     def confirm_own_publishes!
       return unless @confirm_publishes && @channel && @connection_pid == Process.pid
-      raise PublishNotConfirmed, 'the connection dropped with messages unconfirmed' if @unconfirmed_lost
-      raise PublishNotConfirmed, 'RabbitMQ refused a message' unless @channel.wait_for_confirms
+
+      raise PublishNotConfirmed, 'the connection was recovered after publishing' if @connection_recovered
+      confirmed = @channel.wait_for_confirms
+      raise PublishNotConfirmed, 'the connection was recovered after publishing' if @connection_recovered
+      raise PublishNotConfirmed, 'RabbitMQ refused a message' unless confirmed
     end
 
     # Close the connection this process opened. Leaves a connection inherited from a parent alone (closing it would
@@ -131,11 +135,9 @@ module Leveret
       @mq_connection ||= begin
         conn = Bunny.new(configuration.amqp)
         if @confirm_publishes
-          # Runs before Bunny reconnects, while the channel still lists what the broker had not confirmed; the
-          # recovered channel starts that list afresh.
-          conn.before_recovery_attempt_starts do
-            @unconfirmed_lost = true if @channel && !@channel.unconfirmed_set.to_a.empty?
-          end
+          # Any recovery at all: a recovery clears Bunny's list of unconfirmed publishes, and a publish made while it
+          # starts may not be on that list in the first place, so its state cannot tell what was lost.
+          conn.before_recovery_attempt_starts { @connection_recovered = true }
         end
         conn.start
         @connection_pid = Process.pid

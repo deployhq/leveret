@@ -88,6 +88,45 @@ describe Leveret do
     end
   end
 
+  describe '.confirm_own_publishes!' do
+    # Runs in a fork, as in a Worker child, so the parent's connection is not touched. Returns what the child saw.
+    def in_child(recover:)
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        Leveret.confirm_publishes!
+        Leveret.exchange.publish('{}', routing_key: 'no-such-queue')
+        if recover
+          # The publish is confirmed first: a recovery afterwards must still count, because a publish made while it
+          # starts may never be tracked at all.
+          Leveret.channel.wait_for_confirms
+          Leveret.send(:mq_connection).notify_of_recovery_attempt_start
+        end
+        outcome = begin
+          Leveret.confirm_own_publishes!
+          'confirmed'
+        rescue Leveret::PublishNotConfirmed
+          'not confirmed'
+        end
+        writer.puts(outcome)
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      reader.gets.to_s.strip
+    ensure
+      Process.wait(pid) if pid
+    end
+
+    it 'returns once the broker has confirmed what this process published' do
+      expect(in_child(recover: false)).to eq('confirmed')
+    end
+
+    it 'refuses to vouch for anything once the connection has started a recovery' do
+      expect(in_child(recover: true)).to eq('not confirmed')
+    end
+  end
+
   describe '.log' do
     let(:log) { Leveret.log }
 

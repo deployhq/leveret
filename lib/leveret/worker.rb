@@ -146,7 +146,7 @@ module Leveret
 
     # Everything the child does. Whatever happens, it leaves through exit!, after its exit hook and log flush: never
     # through a normal exit, which would run the at_exit handlers inherited from the parent. A child that fails before
-    # reporting leaves its message unacknowledged (redelivered later), as it always has.
+    # reporting is handled by the parent (#settle_unreported).
     def run_child(incoming_message, reader, writer)
       status = 0
       tag = incoming_message.delivery_tag
@@ -159,8 +159,7 @@ module Leveret
         Leveret.configuration.after_fork.call
 
         result = perform_job(incoming_message.params)
-        Leveret.delay_queue.republish(incoming_message) if result == :delay
-        result = confirm_publishes(result, tag)
+        result = publish_and_confirm(result, incoming_message, tag)
         close_own_connection(tag)
         report_result(writer, result, tag)
 
@@ -175,14 +174,16 @@ module Leveret
       end
     end
 
-    # The result to report once RabbitMQ has confirmed everything the job published (an enqueue, or the delay
-    # republish). If it cannot be sure it has, the job is requeued rather than acknowledged: running it again is
-    # recoverable, losing what it published is not.
-    def confirm_publishes(result, tag)
+    # Put a delayed job back on the delay queue, then return the result to report once RabbitMQ has confirmed
+    # everything the job published (an enqueue, or that republish). If the republish fails or the confirmation cannot
+    # be had, the job is requeued rather than acknowledged: running it again is recoverable, losing what it published
+    # is not.
+    def publish_and_confirm(result, incoming_message, tag)
+      Leveret.delay_queue.republish(incoming_message) if result == :delay
       Leveret.confirm_own_publishes!
       result
-    rescue Leveret::PublishNotConfirmed, Timeout::Error, Bunny::Exception => e
-      log.error "[#{tag}] Requeueing: could not confirm what the job published (#{e.class}: #{e.message})"
+    rescue StandardError => e
+      log.error "[#{tag}] Requeueing: could not publish or confirm what the job published (#{e.class}: #{e.message})"
       :requeue
     end
 
@@ -207,9 +208,6 @@ module Leveret
 
     # Wait (in a thread, so the main loop keeps consuming) for the child's result, settle the message with it, then
     # reap the child. Call with @in_flight_lock held: the thread is registered before it can finish.
-    #
-    # A child that ends without reporting (killed, or crashed outside the job) leaves the message unacknowledged, as it
-    # always has: RabbitMQ redelivers it when this channel closes.
     def settle_when_reported(pid, reader, incoming_message)
       thread = Thread.new do
         begin
@@ -219,8 +217,7 @@ module Leveret
             SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(line.strip.to_sym) }
             @in_flight_lock.synchronize { @in_flight[Thread.current] = nil }
           else
-            log.warn "[#{incoming_message.delivery_tag}] Child process #{pid} ended without reporting a result; " \
-              "leaving the message unacknowledged"
+            settle_unreported(pid, incoming_message)
           end
         rescue StandardError => e
           log.error "[#{incoming_message.delivery_tag}] Could not settle the message: #{e.class}: #{e.message}"
@@ -235,6 +232,23 @@ module Leveret
       end
       @in_flight[thread] = incoming_message.delivery_tag
       thread
+    end
+
+    # A child ended without reporting (killed, e.g. by the OOM killer, or failed outside the job). Requeue the message
+    # once, so a one-off death neither loses the job nor holds one of the channel's prefetch slots until the worker
+    # restarts. If it had already been redelivered, leave it unacknowledged as before: it may kill every child that
+    # runs it, and requeueing again would loop. It then holds its slot, and is redelivered, when this worker stops.
+    def settle_unreported(pid, incoming_message)
+      tag = incoming_message.delivery_tag
+      job = incoming_message.params[:job]
+      if incoming_message.delivery_info.redelivered
+        log.error "[#{tag}] Child process #{pid} ended without reporting a result for #{job}, which had already been " \
+          "redelivered; leaving it unacknowledged until this worker stops"
+      else
+        log.warn "[#{tag}] Child process #{pid} ended without reporting a result for #{job}; requeueing it once"
+        SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(:requeue) }
+        @in_flight_lock.synchronize { @in_flight[Thread.current] = nil }
+      end
     end
 
     # The child's result line, or nil if it exits without one. Watches the child as well as the pipe: a process the

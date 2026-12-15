@@ -141,7 +141,13 @@ old one (as process managers' "start, then term" restart modes do) keeps jobs fl
 Child processes never use the worker's own RabbitMQ connection: they open their own when a job enqueues another, and
 close it before they exit. This matters over TLS, where a forked process writing on its parent's connection breaks it.
 A job is acknowledged only once RabbitMQ has confirmed everything it published (publisher confirms); if that cannot be
-established, for instance because the connection dropped with a message unconfirmed, the job is requeued instead.
+established, for instance because the child's connection was recovered after a network failure, or a delayed job's
+republish failed, the job is requeued instead.
+
+A child that dies without reporting a result (killed by the OOM killer, say) has its message requeued once. If that
+message had already been redelivered, it is left unacknowledged and logged as an error instead, so a job that kills
+every child cannot loop; it then holds one of the worker's concurrent slots until the worker stops, when RabbitMQ
+redelivers it.
 
 ## Configuration
 
