@@ -5,7 +5,7 @@ module Leveret
 
     attr_accessor :incoming_message
 
-    def_delegators :Leveret, :log, :delay_queue
+    def_delegators :Leveret, :log
 
     # @param [Message] incoming_message Contains delivery information such as the delivery_tag
     def initialize(incoming_message)
@@ -38,11 +38,11 @@ module Leveret
       channel.reject(delivery_tag, true)
     end
 
-    # Acknowledge the message, but publish it onto the delay queue for execution later
+    # Acknowledge a message the job asked to run later. The worker's child has already republished it to the delay
+    # queue on its own connection (Worker#run_child), so the consuming connection never publishes.
     def delay
       log.debug ["[#{delivery_tag}] Delaying message"]
       channel.acknowledge(delivery_tag)
-      delay_queue.republish(incoming_message)
     end
 
     private
