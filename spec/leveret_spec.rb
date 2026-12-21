@@ -164,6 +164,91 @@ describe Leveret do
     end
   end
 
+  # Runs the block in a fork, so nothing it connects or configures reaches this process; returns what it returned, as
+  # a string, or the class of what it raised.
+  def outcome_in_child
+    reader, writer = IO.pipe
+    pid = fork do
+      reader.close
+      outcome = begin
+        yield.to_s
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e.class.name
+      end
+      writer.puts(outcome)
+      writer.close
+      exit!(0)
+    end
+    writer.close
+    Timeout.timeout(20) { reader.gets.to_s.strip }
+  ensure
+    reader&.close
+    if pid
+      begin
+        Process.kill('KILL', pid)
+      rescue Errno::ESRCH
+        nil
+      end
+      Process.wait(pid)
+    end
+  end
+
+  describe 'automatic recovery' do
+    # Session#recover_from_network_failure calls #start on the session itself, outside any bound around Leveret's own
+    # call, so each session Leveret creates carries the bound with it.
+    it "bounds the reconnects of the sessions Leveret creates" do
+      with_silent_server do |port, _accepted|
+        created = outcome_in_child do
+          session = nil
+          allow(Bunny).to receive(:new).and_wrap_original { |original, *args| session = original.call(*args) }
+          Leveret.confirm_publishes!
+          Leveret.configuration.amqp = silent_tls_amqp(port)
+          Leveret.configuration.connection_start_timeout = 0.3
+          begin
+            Leveret.channel
+          rescue Leveret::ConnectionStartTimeout
+            nil
+          end
+          session.is_a?(Leveret::BoundedStart)
+        end
+        expect(created).to eq('true')
+
+        recovered = outcome_in_child do
+          Leveret.configuration.connection_start_timeout = 0.3
+          session = Bunny.new(silent_tls_amqp(port).merge(network_recovery_interval: 0)).extend(Leveret::BoundedStart)
+          session.recoverable_exceptions = [] # end recovery at the first failed attempt
+          session.send(:recover_from_network_failure)
+        end
+        expect(recovered).to eq('Leveret::ConnectionStartTimeout')
+      end
+    end
+  end
+
+  describe 'a session whose start failed' do
+    # A start that completed just after the deadline has a reader loop running against a closed socket; left alone,
+    # its recovery would reconnect it in the background with nothing holding it.
+    it 'is closed, with its recovery switched off' do
+      outcome = outcome_in_child do
+        session = Bunny.new(Leveret.configuration.amqp, automatically_recover: true)
+        session.start
+        Leveret.send(:discard_session, session)
+        [session.closed?, session.automatically_recover?].join(' ')
+      end
+      expect(outcome).to eq('true false')
+    end
+
+    it 'is left to its recovery when it is recovering' do
+      outcome = outcome_in_child do
+        session = Bunny.new(Leveret.configuration.amqp, automatically_recover: true)
+        session.start
+        allow(session).to receive(:recovering_from_network_failure?).and_return(true)
+        Leveret.send(:discard_session, session)
+        [session.open?, session.automatically_recover?].join(' ')
+      end
+      expect(outcome).to eq('true true')
+    end
+  end
+
   describe 'opening a connection' do
     # Bunny leaves the TLS handshake untimed. A broker that accepted the TCP connection and then went quiet held
     # production Worker children in it for days.

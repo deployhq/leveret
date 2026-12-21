@@ -58,6 +58,15 @@ class SpawningTestJob
   end
 end
 
+# Runs a subprocess and treats its death as failure, as a job running git does.
+class SubprocessTestJob
+  include Leveret::Job
+
+  def perform
+    system('sleep', '60') or raise 'subprocess failed'
+  end
+end
+
 describe Leveret::Worker do
   describe '.new' do
     it 'uses the default queue if none is specified' do
@@ -424,6 +433,55 @@ describe Leveret::Worker do
         rescue Errno::ESRCH
           nil
         end
+      end
+
+      # The child inherits the worker's TERM trap, which only sets a flag. Kept, it would ignore the group TERM while
+      # the job's subprocess died, and the job would report reject and drop its message.
+      it 'requeues, not rejects, a job whose subprocess the group TERM killed, with the real traps in place' do
+        Leveret.configuration.shutdown_timeout = 0.3
+        original_grace = Leveret.configuration.child_term_grace
+        Leveret.configuration.child_term_grace = 3
+        original_int = trap('INT', 'DEFAULT')
+        original_term = trap('TERM', 'DEFAULT')
+        worker.send(:setup_traps) # as do_work does, before any fork
+        thread = start_in_fork(SubprocessTestJob)
+        sleep 0.2 # let it start its subprocess
+
+        worker.send(:drain_in_flight)
+
+        expect(thread).not_to be_alive
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      ensure
+        trap('INT', original_int)
+        trap('TERM', original_term)
+        Leveret.configuration.child_term_grace = original_grace
+        thread&.join(10)
+      end
+
+      # A child that exits during the grace period may be reaped, and its pid reused, before the KILL step.
+      it 'never signals the bare pid of a child already reaped' do
+        Leveret.configuration.shutdown_timeout = 0.2
+        original_grace = Leveret.configuration.child_term_grace
+        Leveret.configuration.child_term_grace = 3
+        allow(worker).to receive(:lead_own_process_group) # inherited: the child gets no group, so the bare pid is used
+        pid = nil
+        allow(worker).to receive(:fork).and_wrap_original { |original, &block| pid = original.call(&block) }
+        signals = []
+        allow(Process).to receive(:kill).and_wrap_original do |original, signal, target|
+          signals << [signal, target]
+          original.call(signal, target)
+        end
+        thread = start_in_fork(SlowTestJob, params: { seconds: 60 })
+        sleep 0.2
+
+        worker.send(:drain_in_flight)
+
+        expect(signals).to include(['TERM', pid]) # the child was still alive: the fallback was right
+        expect(signals).not_to include(['KILL', pid]) # gone by then: only its group may be signalled
+        expect(recorder.calls).to eq([[:requeue, 'tag-1', Process.pid]])
+      ensure
+        Leveret.configuration.child_term_grace = original_grace
+        thread&.join(10)
       end
 
       it 'leaves a redelivered job unsettled when it kills its child at shutdown_timeout' do

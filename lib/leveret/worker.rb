@@ -24,8 +24,9 @@ module Leveret
     KILLED_CHILD_SETTLE_TIMEOUT = 5
 
     # What the worker knows about one running child: its pid, the delivery tag of its message until that is settled
-    # (nil afterwards, while the child finishes exiting), and the Process.detach thread that reaps it.
-    InFlight = Struct.new(:pid, :tag, :reaper)
+    # (nil afterwards, while the child finishes exiting), the Process.detach thread that reaps it, and whether
+    # #kill_unsettled has begun stopping it.
+    InFlight = Struct.new(:pid, :tag, :reaper, :stopping)
 
     # @!attribute queues
     #   @return [Array<Queue>] All of the queues this worker is going to subscribe to
@@ -164,6 +165,7 @@ module Leveret
       status = 0
       tag = incoming_message.delivery_tag
       begin
+        restore_default_signal_handlers
         reader.close
         lead_own_process_group
         self.process_name = 'leveret-worker-child'
@@ -186,6 +188,17 @@ module Leveret
         flush_own_log
         exit!(status)
       end
+    end
+
+    # The child inherits the parent's INT and TERM traps (#setup_traps), which only set a flag nothing in the child
+    # reads. Left in place, the TERM #kill_unsettled sends the group would be ignored by the child while it killed
+    # the job's git or ssh, and a job reading that as a failure would report :reject and drop its message. With Ruby's
+    # own handlers the signal raises SignalException in the job, which no Job#run rescue catches, so the child exits
+    # unreported and the message is requeued (#settle_unreported). First thing in the child, before anything can
+    # signal its group.
+    def restore_default_signal_handlers
+      trap('INT', 'DEFAULT')
+      trap('TERM', 'DEFAULT')
     end
 
     # Make this child the leader of its own process group, so that whatever the job starts (git, ssh, a build) can be
@@ -245,7 +258,11 @@ module Leveret
         begin
           line = read_result(reaper, reader)
           reader.close
-          if line
+          if line && rejected_while_stopping?(line)
+            log.warn "[#{incoming_message.delivery_tag}] Child process #{pid} reported reject while being stopped at " \
+              "shutdown; treating it as unreported rather than dropping the message"
+            settle_unreported(pid, incoming_message)
+          elsif line
             SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(line.strip.to_sym) }
             mark_settled
           else
@@ -260,6 +277,13 @@ module Leveret
       end
       @in_flight[thread] = InFlight.new(pid, incoming_message.delivery_tag, reaper)
       thread
+    end
+
+    # A reject reported once #kill_unsettled has signalled the child's group is not trusted: a job whose subprocess was
+    # just killed under it may well report failure, but the failure is ours. Other results stand -- a job that finished
+    # in the grace period finished.
+    def rejected_while_stopping?(line)
+      line.strip == 'reject' && @in_flight_lock.synchronize { @in_flight[Thread.current].stopping }
     end
 
     def mark_settled
@@ -372,21 +396,29 @@ module Leveret
 
       log.warn "Stopping #{unsettled.size} child process(es) still running unsettled jobs after shutdown_timeout: " +
         unsettled.values.map { |entry| "pid #{entry.pid} [#{entry.tag}]" }.join(', ')
-      unsettled.each_value { |entry| signal_child_group('TERM', entry.pid) }
+      @in_flight_lock.synchronize do
+        unsettled.each_key { |thread| @in_flight[thread].stopping = true if @in_flight[thread] }
+      end
+      unsettled.each_value { |entry| signal_child_group('TERM', entry) }
       grace_deadline = monotonic_now + (configuration.child_term_grace || 0)
       sleep 0.05 while monotonic_now < grace_deadline && unsettled.values.any? { |entry| entry.reaper.alive? }
-      unsettled.each_value { |entry| signal_child_group('KILL', entry.pid) }
+      unsettled.each_value { |entry| signal_child_group('KILL', entry) }
 
       deadline = monotonic_now + KILLED_CHILD_SETTLE_TIMEOUT
       unsettled.each_key { |thread| thread.join([deadline - monotonic_now, 0].max) }
     end
 
-    # Signal the child's process group, or the child alone if it never got a group of its own.
-    def signal_child_group(signal, pid)
-      Process.kill(signal, -pid)
+    # Signal the child's process group, or the child alone if it never got a group of its own. The bare pid is
+    # signalled only while the child's reaper is still running, so the pid cannot have been reaped and reused. The
+    # group is signalled even after the child has gone, for whatever it started: a group id is not reused while any
+    # process is still in the group.
+    def signal_child_group(signal, entry)
+      Process.kill(signal, -entry.pid)
     rescue Errno::ESRCH, Errno::EPERM
+      return unless entry.reaper.alive?
+
       begin
-        Process.kill(signal, pid)
+        Process.kill(signal, entry.pid)
       rescue Errno::ESRCH
         nil # gone already
       end
