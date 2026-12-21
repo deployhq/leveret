@@ -356,6 +356,33 @@ describe Leveret::Worker do
         Leveret.configuration.before_child_exit = original_hook
       end
 
+      # A TERM raised in run_child's ensure would cut the exit hook short, or, landing outside its rescue, skip exit!
+      # and run the parent's at_exit handlers in the child.
+      it 'finishes the exit hook and leaves through exit! when TERM arrives during the hook' do
+        original_hook = Leveret.configuration.before_child_exit
+        marker = File.join(Dir.mktmpdir, 'hook-finished')
+        Leveret.configuration.before_child_exit = proc do
+          sleep 1
+          File.write(marker, 'yes')
+        end
+        pid = nil
+        reaper = nil
+        allow(worker).to receive(:fork).and_wrap_original { |original, &block| pid = original.call(&block) }
+        allow(Process).to receive(:detach).and_wrap_original { |original, child| reaper = original.call(child) }
+
+        thread = worker.send(:fork_and_run, message_for('NoSuchTestJob')) # fails before reporting, then runs the hook
+        sleep 0.4
+        Process.kill('TERM', pid)
+        thread.join(10)
+
+        status = reaper.value
+        expect(File.exist?(marker)).to be(true)
+        expect(status.signaled?).to be(false)
+        expect(status.exitstatus).to eq(1)
+      ensure
+        Leveret.configuration.before_child_exit = original_hook
+      end
+
       it 'closes both ends of the pipe when the fork fails' do
         pipe = nil
         allow(IO).to receive(:pipe).and_wrap_original { |original| pipe = original.call }

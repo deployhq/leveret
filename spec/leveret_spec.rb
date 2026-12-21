@@ -225,27 +225,47 @@ describe Leveret do
   end
 
   describe 'a session whose start failed' do
-    # A start that completed just after the deadline has a reader loop running against a closed socket; left alone,
-    # its recovery would reconnect it in the background with nothing holding it.
-    it 'is closed, with its recovery switched off' do
-      outcome = outcome_in_child do
+    # Runs a bounded "start" on a real, open session in a child: +start+ is the block's body, and the deadline is 0.2s.
+    # Returns whether the session was closed and whether it still recovers automatically, plus what was raised.
+    def after_failed_start(recovering_before: false, &start)
+      outcome_in_child do
+        Leveret.configuration.connection_start_timeout = 0.2
         session = Bunny.new(Leveret.configuration.amqp, automatically_recover: true)
         session.start
-        Leveret.send(:discard_session, session)
-        [session.closed?, session.automatically_recover?].join(' ')
+        allow(session).to receive(:recovering_from_network_failure?).and_return(recovering_before)
+        raised = begin
+          Leveret.bound_connection_start(session) { start.call(session) }
+          'none'
+        rescue StandardError => e
+          e.class.name
+        end
+        [session.closed?, session.automatically_recover?, raised].join(' ')
       end
-      expect(outcome).to eq('true false')
     end
 
-    it 'is left to its recovery when it is recovering' do
-      outcome = outcome_in_child do
-        session = Bunny.new(Leveret.configuration.amqp, automatically_recover: true)
-        session.start
+    # A start that completed just after the deadline has a reader loop running against a closed socket; left alone,
+    # its recovery would reconnect it in the background with nothing holding it.
+    it 'is closed, with its recovery switched off, when it ran out of time' do
+      expect(after_failed_start { sleep 0.5 }).to eq('true false Leveret::ConnectionStartTimeout')
+    end
+
+    # The reader loop of a late start can begin recovering before the failure is handled. That recovery is not the
+    # start this call made, so it must not keep the session alive.
+    it 'is discarded even when it began recovering during the start' do
+      outcome = after_failed_start do |session|
         allow(session).to receive(:recovering_from_network_failure?).and_return(true)
-        Leveret.send(:discard_session, session)
-        [session.open?, session.automatically_recover?].join(' ')
+        sleep 0.5
       end
-      expect(outcome).to eq('true true')
+      expect(outcome).to eq('true false Leveret::ConnectionStartTimeout')
+    end
+
+    it 'is left to its recovery when the start was a recovery attempt' do
+      expect(after_failed_start(recovering_before: true) { sleep 0.5 }).to eq('false true Leveret::ConnectionStartTimeout')
+    end
+
+    # A host application that retries #start after an ordinary failure keeps its automatic recovery.
+    it 'is left alone when it failed for any other reason' do
+      expect(after_failed_start { raise IOError, 'refused' }).to eq('false true IOError')
     end
   end
 

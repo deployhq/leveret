@@ -155,6 +155,8 @@ redelivers it.
 Every new RabbitMQ connection must open within `config.connection_start_timeout` (30 seconds by default), or
 `Leveret::ConnectionStartTimeout` is raised. That includes the reconnects of Bunny's automatic recovery on the
 sessions Leveret creates; `Leveret.bound_connection_start` lets an application bound its own sessions the same way.
+A session that ran out of time is closed with its automatic recovery switched off, unless that start was itself a
+recovery attempt; a start that failed for any other reason leaves the session as it was.
 Bunny bounds the TCP connect and the AMQP reads but not the TLS handshake
 between them, so a broker that stops answering mid-handshake would otherwise hold a child forever. A job that
 fails to enqueue because of it is requeued rather than rejected, and the error is passed to `error_handler`.

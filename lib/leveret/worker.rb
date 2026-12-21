@@ -184,6 +184,10 @@ module Leveret
         status = 1
         log.error "[#{tag}] Child process #{Process.pid} failed: #{e.class}: #{e.message}"
       ensure
+        # A TERM or INT here would raise out of the ensure, skip exit! and run the parent's at_exit handlers in this
+        # child. What is left is bounded (CHILD_EXIT_HOOK_TIMEOUT, under child_term_grace), and the KILL still follows.
+        trap('INT', 'IGNORE')
+        trap('TERM', 'IGNORE')
         run_before_child_exit_hook
         flush_own_log
         exit!(status)

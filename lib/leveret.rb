@@ -153,9 +153,10 @@ module Leveret
     # outlive it.
     #
     # The watchdog closes the socket rather than the session: Session#close would try the AMQP close handshake on a
-    # connection that never opened. Once the start has failed, a session that is not in the middle of a recovery is
-    # also shut down, its own recovery switched off first (#discard_session): its caller never gets it, so nothing
-    # else would stop it. That matters when the start completed just after the deadline, with its reader loop already
+    # connection that never opened. Once the deadline has passed, a session whose start was not itself a recovery
+    # attempt is also shut down, its own recovery switched off first (#discard_session): its caller never gets it, so
+    # nothing else would stop it. Any other failure leaves the session as it is, so a caller that retries #start keeps
+    # its automatic recovery. That matters when the start completed just after the deadline, with its reader loop already
     # running against a socket the watchdog has just closed: left alone, recovery would reconnect it in the
     # background, unreferenced. A session that is recovering is left to its recovery, which treats the error as one
     # more failed attempt and tries again.
@@ -163,6 +164,9 @@ module Leveret
       limit = configuration.connection_start_timeout
       return yield if limit.nil? || Thread.current[:leveret_bounding_connection_start]
 
+      # Read before the start, not after: a session whose late start left its reader loop running can begin recovering
+      # on its own before the failure is handled, and that must not save it from being discarded.
+      recovery_attempt = session.respond_to?(:recovering_from_network_failure?) && session.recovering_from_network_failure?
       state = { done: false, expired: false }
       lock = Mutex.new
       watchdog = Thread.new do
@@ -185,15 +189,17 @@ module Leveret
       rescue Exception # rubocop:disable Lint/RescueException
         lock.synchronize { state[:done] = true }
         abandon_connection(session)
-        discard_session(session)
-        raise ConnectionStartTimeout, "RabbitMQ connection did not open within #{limit}s" if state[:expired]
+        if state[:expired]
+          discard_session(session) unless recovery_attempt
+          raise ConnectionStartTimeout, "RabbitMQ connection did not open within #{limit}s"
+        end
 
         raise
       end
       expired = lock.synchronize { state[:done] = true; state[:expired] }
       if expired # it returned, but only after its socket had been closed under it
         abandon_connection(session)
-        discard_session(session)
+        discard_session(session) unless recovery_attempt
         raise ConnectionStartTimeout, "RabbitMQ connection did not open within #{limit}s"
       end
       result
@@ -230,14 +236,17 @@ module Leveret
       end
     end
 
-    # Shut down a session whose start failed, unless it is recovering (see #bound_connection_start). Recovery is
-    # switched off first, so the close cannot itself set off a reconnect. Bounded: the socket is already closed, so the
-    # close only stops the session's threads, but nothing here may hang.
+    # Shut down a session whose start ran out of time (see #bound_connection_start, which decides whether to). Recovery
+    # is switched off first, so the close cannot itself set off a reconnect. Bounded: the socket is already closed, so
+    # the close only stops the session's threads, but nothing here may hang.
     def discard_session(session)
       return unless session.respond_to?(:close)
-      return if session.respond_to?(:recovering_from_network_failure?) && session.recovering_from_network_failure?
 
       session.instance_variable_set(:@automatically_recover, false) if session.instance_variable_defined?(:@automatically_recover)
+      # A reader loop that has already begun recovering is not stopped by that flag, and it treats the ShutdownSignal
+      # the close sends it as one more recoverable failure, so the close would wait on it for good. With nothing
+      # recoverable, the signal ends the recovery and the close completes.
+      session.recoverable_exceptions = [] if session.respond_to?(:recoverable_exceptions=)
       Timeout.timeout(5) { session.close }
     rescue Exception # rubocop:disable Lint/RescueException
       nil # discarded either way
