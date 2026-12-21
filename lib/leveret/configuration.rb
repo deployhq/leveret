@@ -43,10 +43,20 @@ module Leveret
   #   @return [Numeric, nil] On interrupt, how many seconds the worker waits for jobs still running in its children
   #     to finish before it exits. Only the worker can settle those messages, so any left when it gives up are
   #     redelivered and run again. Default: +nil+, wait for every one of them however long it takes.
+  #     When it does expire, children whose jobs are still unsettled are stopped, with every process they started:
+  #     TERM, then KILL after {#child_term_grace} (see Worker#kill_unsettled).
+  # @!attribute child_term_grace
+  #   @return [Numeric] Seconds between the TERM and the KILL sent to an unsettled child's process group when
+  #     shutdown_timeout expires. Default: +10+.
+  # @!attribute connection_start_timeout
+  #   @return [Numeric, nil] Seconds a new RabbitMQ connection may take to open (TCP connect, TLS handshake and AMQP
+  #     handshake together) before {Leveret::ConnectionStartTimeout} is raised. Bunny leaves the TLS handshake
+  #     unbounded, so without this a broker that stops answering mid-handshake holds the process forever.
+  #     Default: +30+. +nil+ leaves it unbounded.
   class Configuration
     attr_accessor :amqp, :exchange_name, :queue_name_prefix, :log_file, :log_level, :default_queue_name, :after_fork,
       :error_handler, :concurrent_fork_count, :delay_exchange_name, :delay_queue_name, :delay_time,
-      :before_child_exit, :shutdown_timeout
+      :before_child_exit, :shutdown_timeout, :connection_start_timeout, :child_term_grace
 
     # Create a new instance of Configuration with a set of sane defaults.
     def initialize
@@ -70,6 +80,8 @@ module Leveret
       self.error_handler = proc { |ex| ex }
       self.concurrent_fork_count = 1
       self.shutdown_timeout = nil
+      self.connection_start_timeout = 30
+      self.child_term_grace = 10
     end
   end
 end

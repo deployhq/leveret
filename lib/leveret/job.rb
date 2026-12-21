@@ -74,6 +74,13 @@ module Leveret
       rescue Leveret::Job::DelayJob
         Leveret.log.warn "Delaying job #{self.class.name} with #{params}"
         :delay
+      rescue Leveret::ConnectionStartTimeout => e
+        # The broker, not the job, failed: rejecting would drop the message. Requeued, and reported like any other
+        # error. Reported rather than raised on, so the child still hands back a result and the worker settles it
+        # even for a message that was already redelivered.
+        Leveret.log.error "#{e.message} when processing #{self.class.name}; requeueing"
+        Leveret.configuration.error_handler.call(e, self)
+        :requeue
       rescue StandardError => e
         Leveret.log.error "#{e.message} when processing #{self.class.name} with #{params}"
         Leveret.configuration.error_handler.call(e, self)

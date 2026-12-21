@@ -14,6 +14,19 @@ module Leveret
     # share Leveret.channel.
     SETTLE_LOCK = Mutex.new
 
+    # How long a settle thread waits for its child to exit once the message is settled. The child still has its exit
+    # hook to run (bounded by CHILD_EXIT_HOOK_TIMEOUT) and its log to flush; past this the thread stops waiting and
+    # leaves the child to its reaper (see #settle_when_reported).
+    CHILD_REAP_TIMEOUT = CHILD_EXIT_HOOK_TIMEOUT + 5
+
+    # How long #drain_in_flight waits, after killing the children it gave up on, for their settle threads to notice
+    # and requeue their messages. A settle thread checks on its child at least once a second (#read_result).
+    KILLED_CHILD_SETTLE_TIMEOUT = 5
+
+    # What the worker knows about one running child: its pid, the delivery tag of its message until that is settled
+    # (nil afterwards, while the child finishes exiting), and the Process.detach thread that reaps it.
+    InFlight = Struct.new(:pid, :tag, :reaper)
+
     # @!attribute queues
     #   @return [Array<Queue>] All of the queues this worker is going to subscribe to
     # @!attribute consumers
@@ -33,7 +46,7 @@ module Leveret
       self.consumers = []
       @time_to_die = false
       @stopping = false
-      @in_flight = {} # settle thread => delivery tag, or nil once settled
+      @in_flight = {} # settle thread => InFlight
       @in_flight_lock = Mutex.new
     end
 
@@ -130,7 +143,7 @@ module Leveret
         end
 
         writer.close
-        settle_when_reported(pid, reader, incoming_message)
+        settle_when_reported(Process.detach(pid), reader, incoming_message)
       end
       return started if started
 
@@ -152,6 +165,7 @@ module Leveret
       tag = incoming_message.delivery_tag
       begin
         reader.close
+        lead_own_process_group
         self.process_name = 'leveret-worker-child'
         log.info "[#{tag}] Forked to child process #{Process.pid} to run #{incoming_message.params[:job]}"
 
@@ -172,6 +186,15 @@ module Leveret
         flush_own_log
         exit!(status)
       end
+    end
+
+    # Make this child the leader of its own process group, so that whatever the job starts (git, ssh, a build) can be
+    # signalled with it (#kill_unsettled). Otherwise a killed child's subprocesses would keep running alongside the
+    # requeued rerun of the same job. Best effort: a child that cannot is still signalled itself.
+    def lead_own_process_group
+      Process.setpgid(0, 0)
+    rescue SystemCallError => e
+      log.warn "[#{Process.pid}] Could not give the child its own process group: #{e.class}"
     end
 
     # Put a delayed job back on the delay queue, then return the result to report once RabbitMQ has confirmed
@@ -207,31 +230,50 @@ module Leveret
     end
 
     # Wait (in a thread, so the main loop keeps consuming) for the child's result, settle the message with it, then
-    # reap the child. Call with @in_flight_lock held: the thread is registered before it can finish.
-    def settle_when_reported(pid, reader, incoming_message)
+    # wait for the child to exit. Call with @in_flight_lock held: the thread is registered before it can finish.
+    #
+    # The child is reaped by +reaper+, the Process.detach thread #fork_and_run started for it, and by nothing else:
+    # this thread only ever watches it. It used to reap the child itself with a plain Process.wait(pid) in the ensure,
+    # and when a worker gave up its drain with a child hung (in an untimed TLS handshake, as it happens), VM teardown
+    # killed this thread out of #read_result straight into that wait, where it stayed. The worker sat in teardown for
+    # days, unable to exit, while its hung children kept its connection's socket open so RabbitMQ redelivered nothing.
+    # Teardown kills a detach thread cleanly. It does not survive one STARTED in an ensure during teardown, which is
+    # why the reaper exists from the fork rather than being created here when the wait runs out.
+    def settle_when_reported(reaper, reader, incoming_message)
+      pid = reaper.pid
       thread = Thread.new do
         begin
-          line = read_result(pid, reader)
+          line = read_result(reaper, reader)
           reader.close
           if line
             SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(line.strip.to_sym) }
-            @in_flight_lock.synchronize { @in_flight[Thread.current] = nil }
+            mark_settled
           else
             settle_unreported(pid, incoming_message)
           end
         rescue StandardError => e
           log.error "[#{incoming_message.delivery_tag}] Could not settle the message: #{e.class}: #{e.message}"
         ensure
-          begin
-            Process.wait(pid)
-          rescue Errno::ECHILD
-            nil # already reaped by #read_result
-          end
+          await_exit(reaper)
           @in_flight_lock.synchronize { @in_flight.delete(Thread.current) }
         end
       end
-      @in_flight[thread] = incoming_message.delivery_tag
+      @in_flight[thread] = InFlight.new(pid, incoming_message.delivery_tag, reaper)
       thread
+    end
+
+    def mark_settled
+      @in_flight_lock.synchronize { @in_flight[Thread.current].tag = nil }
+    end
+
+    # Give the child up to CHILD_REAP_TIMEOUT to exit, so the worker keeps counting it (#drain_in_flight) while it
+    # finishes its exit hook. Bounded, so nothing can pin this thread; a child that outlives it is still reaped by its
+    # reaper whenever it does exit.
+    def await_exit(reaper)
+      return if reaper.join(CHILD_REAP_TIMEOUT)
+
+      log.warn "Child process #{reaper.pid} is still running #{CHILD_REAP_TIMEOUT}s after its job was settled; " \
+        'no longer waiting for it'
     end
 
     # A child ended without reporting (killed, e.g. by the OOM killer, or failed outside the job). Requeue the message
@@ -247,14 +289,14 @@ module Leveret
       else
         log.warn "[#{tag}] Child process #{pid} ended without reporting a result for #{job}; requeueing it once"
         SETTLE_LOCK.synchronize { Leveret::ResultHandler.new(incoming_message).handle(:requeue) }
-        @in_flight_lock.synchronize { @in_flight[Thread.current] = nil }
+        mark_settled
       end
     end
 
     # The child's result line, or nil if it exits without one. Watches the child as well as the pipe: a process the
     # job forked (without exec) inherits the pipe's write end and would keep a plain read waiting after the child
     # itself had gone. Reads one line rather than to EOF for the same reason.
-    def read_result(pid, reader)
+    def read_result(reaper, reader)
       buffer = +''
       exited = false
       loop do
@@ -266,20 +308,28 @@ module Leveret
           return buffer if buffer.include?("\n")
         elsif exited
           return nil
-        elsif Process.wait(pid, Process::WNOHANG)
+        elsif !reaper.alive?
           exited = true # check the pipe once more: it may have reported just before exiting
         end
       end
     end
 
     # Wait for every job still running in a child to report, and settle it, keeping this process and its connection
-    # alive meanwhile. With Configuration#shutdown_timeout set, give up after that many seconds and name what is left
-    # unsettled: RabbitMQ redelivers those messages once the children holding this connection's socket exit.
+    # alive meanwhile. With Configuration#shutdown_timeout set, give up after that many seconds.
+    #
+    # Giving up kills every child whose job is still unsettled, and only those, with everything the child started (see
+    # #kill_unsettled): a settled child is merely
+    # finishing its exit hook and goes by itself. Leaving them running is not an option. Each holds this process's
+    # connection socket, inherited across the fork, so RabbitMQ would see the connection as open and redeliver nothing
+    # until they exit, which a child hung on the network never does. Each settle thread then sees its child gone and
+    # settles it as one that died unreported (#settle_unreported: requeued once, or left for redelivery), and its reaper
+    # reaps it; the drain waits up to KILLED_CHILD_SETTLE_TIMEOUT for that before returning. The kill also lands on
+    # a healthy job that simply outlived shutdown_timeout: that was going to be redelivered and run again anyway.
     def drain_in_flight
       deadline = configuration.shutdown_timeout && monotonic_now + configuration.shutdown_timeout
       announced = false
       loop do
-        pending = @in_flight_lock.synchronize { @in_flight.dup }
+        pending = @in_flight_lock.synchronize { @in_flight.transform_values(&:dup) }
         break if pending.empty?
 
         unless announced
@@ -289,6 +339,7 @@ module Leveret
         remaining = deadline && deadline - monotonic_now
         if remaining && remaining <= 0
           log_left_behind(pending.values)
+          kill_unsettled(pending)
           break
         end
         pending.keys.first.join(remaining ? [remaining, 1].min : 1)
@@ -297,13 +348,48 @@ module Leveret
 
     # Name what the drain gave up on: jobs not settled yet (redelivered later) apart from settled ones whose child is
     # only still running its exit hook.
-    def log_left_behind(tags)
-      unsettled = tags.compact
-      exiting = tags.size - unsettled.size
+    def log_left_behind(entries)
+      unsettled = entries.map(&:tag).compact
+      exiting = entries.size - unsettled.size
       unless unsettled.empty?
         log.warn "Exiting with #{unsettled.size} job(s) not settled, to be redelivered: #{unsettled.join(', ')}"
       end
       log.info "Exiting while #{exiting} settled job(s) finish exiting" if exiting.positive?
+    end
+
+    # Stop the children of the drain's unsettled jobs, and every process each of them started, then give their settle
+    # threads a moment to requeue them (see #drain_in_flight).
+    #
+    # Each child leads its own process group (#lead_own_process_group), so the group is signalled, not only the
+    # child: a job's git or ssh would otherwise outlive it and run alongside the rerun. TERM first, so a job can stop
+    # cleanly, then KILL to the whole group once every child has gone or Configuration#child_term_grace has passed.
+    # KILL is sent even to a group whose leader has exited, since what it started may not have. Only signals: each
+    # child already has its reaper, so no pid is waited on twice. A child whose reaper has already finished is
+    # skipped, so a reused pid is never signalled.
+    def kill_unsettled(pending)
+      unsettled = pending.reject { |_, entry| entry.tag.nil? || !entry.reaper.alive? }
+      return if unsettled.empty?
+
+      log.warn "Stopping #{unsettled.size} child process(es) still running unsettled jobs after shutdown_timeout: " +
+        unsettled.values.map { |entry| "pid #{entry.pid} [#{entry.tag}]" }.join(', ')
+      unsettled.each_value { |entry| signal_child_group('TERM', entry.pid) }
+      grace_deadline = monotonic_now + (configuration.child_term_grace || 0)
+      sleep 0.05 while monotonic_now < grace_deadline && unsettled.values.any? { |entry| entry.reaper.alive? }
+      unsettled.each_value { |entry| signal_child_group('KILL', entry.pid) }
+
+      deadline = monotonic_now + KILLED_CHILD_SETTLE_TIMEOUT
+      unsettled.each_key { |thread| thread.join([deadline - monotonic_now, 0].max) }
+    end
+
+    # Signal the child's process group, or the child alone if it never got a group of its own.
+    def signal_child_group(signal, pid)
+      Process.kill(signal, -pid)
+    rescue Errno::ESRCH, Errno::EPERM
+      begin
+        Process.kill(signal, pid)
+      rescue Errno::ESRCH
+        nil # gone already
+      end
     end
 
     def monotonic_now

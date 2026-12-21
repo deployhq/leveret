@@ -135,7 +135,10 @@ On `INT` or `TERM` a worker stops taking new jobs (a message delivered after tha
 waits for the jobs still running in its children to finish and acknowledges them before it exits. Only the worker can
 acknowledge those messages (a delivery is settled on the channel that received it), so a worker that left early would
 have them redelivered and run again. By default it waits however long they take; `config.shutdown_timeout` bounds the
-wait, and anything still running when it expires is redelivered. Starting the replacement worker before stopping the
+wait. When it expires, the children still running unsettled jobs are stopped together with everything they started
+(each child leads its own process group: `TERM`, then `KILL` after `config.child_term_grace`, 10 seconds by default),
+and their messages requeued (or, if already redelivered once, left to RabbitMQ to redeliver): a child left running would
+hold the worker's connection socket open, and RabbitMQ redelivers nothing until it closes. Starting the replacement worker before stopping the
 old one (as process managers' "start, then term" restart modes do) keeps jobs flowing meanwhile.
 
 Child processes never use the worker's own RabbitMQ connection: they open their own when a job enqueues another, and
@@ -148,6 +151,11 @@ A child that dies without reporting a result (killed by the OOM killer, say) has
 message had already been redelivered, it is left unacknowledged and logged as an error instead, so a job that kills
 every child cannot loop; it then holds one of the worker's concurrent slots until the worker stops, when RabbitMQ
 redelivers it.
+
+Every new RabbitMQ connection must open within `config.connection_start_timeout` (30 seconds by default), or
+`Leveret::ConnectionStartTimeout` is raised. Bunny bounds the TCP connect and the AMQP reads but not the TLS handshake
+between them, so a broker that stops answering mid-handshake would otherwise hold a child forever. A job that
+fails to enqueue because of it is requeued rather than rejected, and the error is passed to `error_handler`.
 
 ## Configuration
 
@@ -178,6 +186,10 @@ Leveret.configure do |config|
   config.concurrent_fork_count = 1
   # On INT/TERM, seconds to wait for running jobs before exiting (nil: wait for all of them)
   config.shutdown_timeout = nil
+  # Seconds a new RabbitMQ connection may take to open, TLS handshake included (nil: unbounded)
+  config.connection_start_timeout = 30
+  # Seconds between TERM and KILL for children stopped when shutdown_timeout expires
+  config.child_term_grace = 10
 end
 ```
 

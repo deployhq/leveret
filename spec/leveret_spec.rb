@@ -138,4 +138,70 @@ describe Leveret do
       expect(log.level).to eq(Leveret.configuration.log_level)
     end
   end
+
+  describe '.bound_connection_start' do
+    let(:session) { Bunny.new(Leveret.configuration.amqp) } # never started here
+
+    it 'returns what the block returns, leaving no watchdog behind' do
+      before = Thread.list.size
+      expect(Leveret.bound_connection_start(session) { :opened }).to eq(:opened)
+      expect(Thread.list.size).to eq(before)
+    end
+
+    # Bunny retries #start recursively, and a host application may bound Session#start as well as Leveret
+    # bounding its own call to it.
+    it 'bounds a nested start once' do
+      watchdogs = 0
+      allow(Thread).to receive(:new).and_wrap_original { |original, *args, &blk| watchdogs += 1; original.call(*args, &blk) }
+
+      Leveret.bound_connection_start(session) { Leveret.bound_connection_start(session) { :opened } }
+
+      expect(watchdogs).to eq(1)
+    end
+
+    it 'passes through a failure that is not the deadline' do
+      expect { Leveret.bound_connection_start(session) { raise IOError, 'refused' } }.to raise_error(IOError, 'refused')
+    end
+  end
+
+  describe 'opening a connection' do
+    # Bunny leaves the TLS handshake untimed. A broker that accepted the TCP connection and then went quiet held
+    # production Worker children in it for days.
+    it 'gives up on a TLS handshake that never completes, closing the socket and keeping no connection' do
+      with_silent_server do |port, accepted|
+        reader, writer = IO.pipe
+        pid = fork do
+          reader.close
+          Leveret.confirm_publishes! # as a Worker child does: forget the parent's connection
+          Leveret.configuration.amqp = silent_tls_amqp(port)
+          Leveret.configuration.connection_start_timeout = 0.5
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          outcome = begin
+            Leveret.channel
+            'connected'
+          rescue Leveret::ConnectionStartTimeout => e
+            elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+            kept = Leveret.instance_variable_get(:@mq_connection) ? 'kept' : 'none'
+            "#{e.class} #{elapsed.round(1)} #{kept}"
+          end
+          writer.puts(outcome)
+          writer.close
+          sleep 3 # still alive while the parent checks the socket, so only an explicit close can explain EOF
+          exit!(0)
+        end
+        writer.close
+
+        error, elapsed, kept = reader.gets.to_s.split
+        expect(error).to eq('Leveret::ConnectionStartTimeout')
+        expect(elapsed.to_f).to be_between(0.4, 3)
+        expect(kept).to eq('none')
+        expect(closed_by_peer?(accepted.pop, 1)).to be(true)
+      ensure
+        if pid
+          Process.kill('KILL', pid)
+          Process.wait(pid)
+        end
+      end
+    end
+  end
 end

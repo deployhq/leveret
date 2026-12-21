@@ -17,5 +17,8 @@ describe Leveret::Configuration do
     expect(config.before_child_exit).to be_a(Proc)
     expect(config.error_handler).to be_a(Proc)
     expect(config.concurrent_fork_count).to eq(1)
+    expect(config.shutdown_timeout).to be_nil
+    expect(config.connection_start_timeout).to eq(30)
+    expect(config.child_term_grace).to eq(10)
   end
 end
