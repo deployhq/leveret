@@ -194,8 +194,13 @@ describe Leveret do
   end
 
   describe 'automatic recovery' do
-    # Session#recover_from_network_failure calls #start on the session itself, outside any bound around Leveret's own
-    # call, so each session Leveret creates carries the bound with it.
+    # Bunny's recovery calls #start on the session itself, outside any bound around Leveret's own call, so each session
+    # Leveret creates carries the bound with it. The private method that does it was renamed in Bunny 3.
+    def recover(session)
+      recovery = %i[recover_connection_and_channels recover_from_network_failure].find { |m| session.respond_to?(m, true) }
+      session.send(recovery)
+    end
+
     it "bounds the reconnects of the sessions Leveret creates" do
       with_silent_server do |port, _accepted|
         created = outcome_in_child do
@@ -217,7 +222,7 @@ describe Leveret do
           Leveret.configuration.connection_start_timeout = 0.3
           session = Bunny.new(silent_tls_amqp(port).merge(network_recovery_interval: 0)).extend(Leveret::BoundedStart)
           session.recoverable_exceptions = [] # end recovery at the first failed attempt
-          session.send(:recover_from_network_failure)
+          recover(session)
         end
         expect(recovered).to eq('Leveret::ConnectionStartTimeout')
       end
