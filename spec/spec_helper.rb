@@ -8,6 +8,7 @@ Dir[File.join(File.dirname(__FILE__), 'support/**/*.rb')].each { |f| require f }
 
 RSpec.configure do |c|
   c.include QueueHelpers
+  c.include SilentServer
 
   c.before(:all) do
     Leveret.configure do |conf|

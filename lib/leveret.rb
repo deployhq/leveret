@@ -26,6 +26,21 @@ module Leveret
   # Raised by {Leveret.confirm_own_publishes!} when RabbitMQ may not have everything this process published.
   PublishNotConfirmed = Class.new(StandardError)
 
+  # Raised when a connection to RabbitMQ does not open within Configuration#connection_start_timeout (see
+  # {Leveret.bound_connection_start}). A Worker child usually opens its connection in a job's own +enqueue+; Job#run
+  # requeues the job on this error rather than rejecting it. A StandardError, so Bunny's automatic recovery, which
+  # retries on any StandardError, treats it as one more failed attempt.
+  ConnectionStartTimeout = Class.new(StandardError)
+
+  # Extended onto every Bunny session Leveret creates, so that each start is bounded by {Leveret.bound_connection_start},
+  # including the one Bunny's automatic recovery makes (Session#recover_from_network_failure calls #start on the
+  # session, which a bound around Leveret's own call to it would not cover).
+  module BoundedStart
+    def start
+      Leveret.bound_connection_start(self) { super }
+    end
+  end
+
   class << self
     # @!attribute [w] configuration
     #   @return [Configuration] Set a totally new configuration object
@@ -117,6 +132,82 @@ module Leveret
       connection.close
     end
 
+    # Run +block+, which opens +session+ (a Bunny::Session), giving up after Configuration#connection_start_timeout
+    # with {ConnectionStartTimeout}. Leveret's own sessions reach it through {BoundedStart}; public so that a host
+    # application can bound every Bunny session it opens the same way (prepended to Bunny::Session#start). Re-entrant:
+    # a start already being bounded on this thread is not bounded twice, so the two together bound a start once.
+    #
+    # Bunny bounds only parts of a start. Its connection_timeout covers the TCP connect, and its read timeout the AMQP
+    # frames, but the TLS handshake between them is a bare OpenSSL::SSL::SSLSocket#connect with no deadline at all,
+    # and there are no heartbeats before connection.tune. A broker that accepts the TCP connection and then goes
+    # quiet mid-handshake therefore held a Worker child forever: on one production host three children sat in that
+    # handshake for three days, and the worker that forked them could not exit until they were killed.
+    #
+    # The deadline is enforced by closing the session's socket from a watchdog thread, not by Timeout: closing an IO
+    # wakes a thread blocked on it with IOError ("stream closed in another thread"), the TLS handshake included, on
+    # every Ruby this gem supports, and nothing is raised asynchronously into Bunny's own code. Timeout.timeout would
+    # Thread#raise into whatever Bunny is doing, its ensure blocks and its recovery included, and Bunny rescues
+    # StandardError inside #start to retry the next host. Whatever Bunny raises instead once its socket is gone, or
+    # retries against another host and fails again, is translated into ConnectionStartTimeout once the deadline has
+    # passed. The watchdog keeps closing whatever socket the session holds until the block returns, so no retry can
+    # outlive it.
+    #
+    # The watchdog closes the socket rather than the session: Session#close would try the AMQP close handshake on a
+    # connection that never opened. Once the deadline has passed, a session whose start was not itself a recovery
+    # attempt is also shut down, its own recovery switched off first (#discard_session): its caller never gets it, so
+    # nothing else would stop it. Any other failure leaves the session as it is, so a caller that retries #start keeps
+    # its automatic recovery. That matters when the start completed just after the deadline, with its reader loop already
+    # running against a socket the watchdog has just closed: left alone, recovery would reconnect it in the
+    # background, unreferenced. A session that is recovering is left to its recovery, which treats the error as one
+    # more failed attempt and tries again.
+    def bound_connection_start(session)
+      limit = configuration.connection_start_timeout
+      return yield if limit.nil? || Thread.current[:leveret_bounding_connection_start]
+
+      # Read before the start, not after: a session whose late start left its reader loop running can begin recovering
+      # on its own before the failure is handled, and that must not save it from being discarded.
+      recovery_attempt = session.respond_to?(:recovering_from_network_failure?) && session.recovering_from_network_failure?
+      state = { done: false, expired: false }
+      lock = Mutex.new
+      watchdog = Thread.new do
+        sleep limit
+        loop do
+          lock.synchronize do
+            break if state[:done]
+
+            state[:expired] = true
+            abandon_connection(session)
+          end
+          break if lock.synchronize { state[:done] }
+
+          sleep 0.1
+        end
+      end
+      Thread.current[:leveret_bounding_connection_start] = true
+      begin
+        result = yield
+      rescue Exception # rubocop:disable Lint/RescueException
+        lock.synchronize { state[:done] = true }
+        abandon_connection(session)
+        if state[:expired]
+          discard_session(session) unless recovery_attempt
+          raise ConnectionStartTimeout, "RabbitMQ connection did not open within #{limit}s"
+        end
+
+        raise
+      end
+      expired = lock.synchronize { state[:done] = true; state[:expired] }
+      if expired # it returned, but only after its socket had been closed under it
+        abandon_connection(session)
+        discard_session(session) unless recovery_attempt
+        raise ConnectionStartTimeout, "RabbitMQ connection did not open within #{limit}s"
+      end
+      result
+    ensure
+      Thread.current[:leveret_bounding_connection_start] = nil if watchdog
+      watchdog&.kill&.join(1)
+    end
+
     # Logger used throughout Leveret, see {Configuration} for config options.
     #
     # @return [Logger] Standard ruby logger
@@ -133,7 +224,7 @@ module Leveret
     def mq_connection
       drop_inherited_connection!
       @mq_connection ||= begin
-        conn = Bunny.new(configuration.amqp)
+        conn = Bunny.new(configuration.amqp).extend(BoundedStart)
         if @confirm_publishes
           # Any recovery at all: a recovery clears Bunny's list of unconfirmed publishes, and a publish made while it
           # starts may not be on that list in the first place, so its state cannot tell what was lost.
@@ -143,6 +234,28 @@ module Leveret
         @connection_pid = Process.pid
         conn
       end
+    end
+
+    # Shut down a session whose start ran out of time (see #bound_connection_start, which decides whether to). Recovery
+    # is switched off first, so the close cannot itself set off a reconnect. Bounded: the socket is already closed, so
+    # the close only stops the session's threads, but nothing here may hang.
+    def discard_session(session)
+      return unless session.respond_to?(:close)
+
+      session.instance_variable_set(:@automatically_recover, false) if session.instance_variable_defined?(:@automatically_recover)
+      # A reader loop that has already begun recovering is not stopped by that flag, and it treats the ShutdownSignal
+      # the close sends it as one more recoverable failure, so the close would wait on it for good. With nothing
+      # recoverable, the signal ends the recovery and the close completes.
+      session.recoverable_exceptions = [] if session.respond_to?(:recoverable_exceptions=)
+      Timeout.timeout(5) { session.close }
+    rescue Exception # rubocop:disable Lint/RescueException
+      nil # discarded either way
+    end
+
+    def abandon_connection(conn)
+      conn.transport&.close if conn.respond_to?(:transport)
+    rescue StandardError
+      nil # a socket that will not close is no worse than the failure being raised
     end
 
     # A forked process inherits its parent's connection, channel and exchange objects, which all write on the
