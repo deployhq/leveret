@@ -89,8 +89,12 @@ module Leveret
     #
     # @return [Bunny::Queue] RabbitMQ queue
     def connect_to_queue
-      queue = channel.queue(mq_name, durable: true, auto_delete: false, arguments: { 'x-max-priority' => 2 })
-      queue.bind(exchange, routing_key: name)
+      # queue.declare and queue.bind are synchronous on the shared channel: see Leveret.synchronize.
+      queue = Leveret.synchronize do
+        channel.queue(mq_name, durable: true, auto_delete: false, arguments: { 'x-max-priority' => 2 }).tap do |q|
+          q.bind(exchange, routing_key: name)
+        end
+      end
       log.debug "Connected to #{mq_name}, bound on #{name}"
       queue
     end

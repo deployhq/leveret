@@ -1,6 +1,7 @@
 require 'bunny'
 require 'json'
 require 'logger'
+require 'monitor'
 # Queue, Worker and DelayQueue all `extend Forwardable`, but nothing required it. Loading the gem
 # standalone (its own spec suite) therefore failed with an uninitialized-constant error; under
 # Rails it only ever worked because ActiveSupport happens to require forwardable first.
@@ -26,6 +27,10 @@ module Leveret
   # Raised by {Leveret.confirm_own_publishes!} when RabbitMQ may not have everything this process published.
   PublishNotConfirmed = Class.new(StandardError)
 
+  # See {.synchronize}. A constant, so it exists before any thread can reach for it.
+  LOCK = Monitor.new
+  private_constant :LOCK
+
   class << self
     # @!attribute [w] configuration
     #   @return [Configuration] Set a totally new configuration object
@@ -44,15 +49,34 @@ module Leveret
       yield(configuration) if block_given?
     end
 
+    # Runs the block holding the lock that every declaration on Leveret's channel, and every memoized AMQP object,
+    # is made under. A synchronous AMQP method (queue.declare, exchange.declare, queue.bind) sends a frame and then
+    # takes the next reply the channel receives, and Bunny does not serialize them, so two threads declaring at once
+    # take each other's replies: a thread waiting for queue.declare-ok got exchange.declare-ok and raised
+    # NoMethodError (undefined method 'queue'). A Rails app enqueues from every Puma thread, and each queue is
+    # declared on first use, so this hit whenever two requests enqueued at once right after a restart.
+    # Reentrant: {Queue} declares under it and calls {.exchange}, which calls {.channel}. Safe across fork: Ruby
+    # releases, in the child, a lock held by a thread that does not exist there.
+    def synchronize(&block)
+      LOCK.synchronize(&block)
+    end
+
     # Connect to the RabbitMQ exchange that Leveret uses, used by the {Queue} for publishing and subscribing, not
     # recommended for general use.
     #
     # @see http://reference.rubybunny.info/Bunny/Exchange.html Bunny documentation
     # @return [Bunny::Exchange] RabbitMQ exchange
     def exchange
-      drop_inherited_connection!
-      @exchange ||= channel.exchange(Leveret.configuration.exchange_name, type: :direct, durable: true,
-        auto_delete: false)
+      # Without the lock once made, so a publish never waits behind another queue's first declaration. A forked
+      # child takes the locked path, where drop_inherited_connection! replaces the parent's objects.
+      exchange = @exchange
+      return exchange if exchange && @connection_pid == Process.pid
+
+      synchronize do
+        drop_inherited_connection!
+        @exchange ||= channel.exchange(Leveret.configuration.exchange_name, type: :direct, durable: true,
+          auto_delete: false)
+      end
     end
 
     # Connect to the RabbitMQ channel that {Queue} and {Worker} both use. This channel is not thread safe, so should
@@ -61,29 +85,35 @@ module Leveret
     # @see http://reference.rubybunny.info/Bunny/Channel.html Bunny documentation
     # @return [Bunny::Channel] RabbitMQ chanel
     def channel
-      drop_inherited_connection!
-      @channel ||= begin
-        chan = mq_connection.create_channel
-        chan.prefetch(configuration.concurrent_fork_count)
-        chan.confirm_select if @confirm_publishes
-        chan
+      synchronize do
+        drop_inherited_connection!
+        @channel ||= begin
+          chan = mq_connection.create_channel
+          chan.prefetch(configuration.concurrent_fork_count)
+          chan.confirm_select if @confirm_publishes
+          chan
+        end
       end
     end
 
     def delay_queue
-      drop_inherited_connection!
-      @delay_queue ||= Leveret::DelayQueue.new
+      synchronize do
+        drop_inherited_connection!
+        @delay_queue ||= Leveret::DelayQueue.new
+      end
     end
 
     # Forget every AMQP object this process holds, so the next use connects afresh. Never closes them: in a forked
     # child they belong to the parent, and closing writes on the parent's socket.
     def reset_connection!
-      @mq_connection = nil
-      @connection_pid = nil
-      @channel = nil
-      @exchange = nil
-      @delay_queue = nil
-      @connection_recovered = false
+      synchronize do
+        @mq_connection = nil
+        @connection_pid = nil
+        @channel = nil
+        @exchange = nil
+        @delay_queue = nil
+        @connection_recovered = false
+      end
     end
 
     # Used by a Worker child before it runs its job: everything this process publishes from now on is confirmed by
@@ -110,11 +140,12 @@ module Leveret
     # Close the connection this process opened. Leaves a connection inherited from a parent alone (closing it would
     # write on the parent's socket). Says nothing about delivery; see {.confirm_own_publishes!}.
     def close_own_connection!
-      return unless @mq_connection && @connection_pid == Process.pid
+      connection = synchronize do
+        next unless @mq_connection && @connection_pid == Process.pid
 
-      connection = @mq_connection
-      reset_connection!
-      connection.close
+        @mq_connection.tap { reset_connection! }
+      end
+      connection&.close
     end
 
     # Logger used throughout Leveret, see {Configuration} for config options.
