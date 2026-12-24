@@ -72,13 +72,17 @@ describe 'Leveret from several threads' do
         end
       end
       THREADS.times { start << true }
-      stuck = threads.reject { |t| t.join(10) }
-      next if stuck.empty?
-
-      # A stuck thread may hold Leveret's lock, and the next round's reset_connection! would wait on it
-      # forever: stop now and fail instead.
-      stuck.each(&:kill).each(&:join)
-      raise "#{stuck.size} thread(s) did not finish their enqueue in 10s (round #{round})"
+      # One 10s deadline for the whole round, not 10s per thread.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+      begin
+        threads.each { |t| t.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
+        stuck = threads.count(&:alive?)
+        raise "#{stuck} thread(s) did not finish their enqueue in 10s (round #{round})" if stuck.positive?
+      ensure
+        # A stuck thread may hold Leveret's lock, and the next round's reset_connection! (or the queue
+        # cleanup) would wait on it forever: stop every unfinished thread before going on.
+        threads.each { |t| t.kill.join if t.alive? }
+      end
     end
 
     failures = []
