@@ -67,6 +67,11 @@ module Leveret
     # @see http://reference.rubybunny.info/Bunny/Exchange.html Bunny documentation
     # @return [Bunny::Exchange] RabbitMQ exchange
     def exchange
+      # Without the lock once made, so a publish never waits behind another queue's first declaration. A forked
+      # child takes the locked path, where drop_inherited_connection! replaces the parent's objects.
+      exchange = @exchange
+      return exchange if exchange && @connection_pid == Process.pid
+
       synchronize do
         drop_inherited_connection!
         @exchange ||= channel.exchange(Leveret.configuration.exchange_name, type: :direct, durable: true,
