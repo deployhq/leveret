@@ -23,9 +23,11 @@ module Leveret
     private
 
     def connect_to_queue
-      queue = channel.queue(configuration.delay_queue_name, durable: true,
-        arguments: { 'x-dead-letter-exchange': configuration.exchange_name })
-      queue.bind(delay_exchange)
+      # Synchronous declarations on the shared channel: see Leveret.synchronize.
+      queue = Leveret.synchronize do
+        channel.queue(configuration.delay_queue_name, durable: true,
+          arguments: { 'x-dead-letter-exchange': configuration.exchange_name }).tap { |q| q.bind(delay_exchange) }
+      end
       log.info "Connected to #{configuration.delay_queue_name}, bound to #{configuration.delay_exchange_name}"
       queue
     end

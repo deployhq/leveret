@@ -150,8 +150,11 @@ module Leveret
       # @return [Queue] Cached Queue object for publishing jobs
       def queue(q_name = nil)
         q_name ||= job_options[:queue_name]
-        @queue ||= {}
-        @queue[q_name] ||= Leveret::Queue.new(q_name)
+        # Under Leveret's lock, so two threads enqueueing at once declare the queue once (see Leveret.synchronize).
+        Leveret.synchronize do
+          @queue ||= {}
+          @queue[q_name] ||= Leveret::Queue.new(q_name)
+        end
       end
     end
 
